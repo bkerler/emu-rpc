@@ -1,0 +1,7 @@
+setuptools
+unicorn==2.1.4
+pyelftools
+jupyter
+jupyter_client
+colorama
+pytest

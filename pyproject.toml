@@ -1,0 +1,33 @@
+[project]
+name = "emu-rpc"
+version = "0.1.0"
+description = "Unicorn-based emulation framework with RPC and MCP servers"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "setuptools",
+    "unicorn==2.1.4",
+    "pyelftools",
+    "colorama",
+    "click>=8.1.0",
+    "mcp>=2,<3",
+    "pytest"
+]
+
+[project.scripts]
+emu-rpc = "emu_rpc.cli:cli"
+emu-rpcd = "emu_rpc.daemon:main"
+emu-rpc-codex = "emu_rpc.codex:main"
+emu-mcp = "mcp_server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["Library", "emu_rpc"]
+force-include = { "emulator.py" = "emulator.py", "mcp_server.py" = "mcp_server.py", "pycharm_wrapper.py" = "pycharm_wrapper.py" }
+
+[tool.black]
+target-version = ["py310"]

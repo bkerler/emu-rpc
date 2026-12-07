@@ -2,11 +2,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from emulator import *
 import hashlib
-import os
 from binascii import hexlify
-from unicorn.arm_const import *
+from struct import pack
+
+from emu_rpc import Emu, TraceOptions
 
 passwd = b"Excitedstreet320"
 http_passwd_digest = bytes(hashlib.sha256(passwd).hexdigest().lower(), "utf-8")
@@ -40,8 +40,7 @@ def elf_load(a, data):
 stack = 0x400000
 pos = stack + 0x60000
 a = Emu(arch="arm", mode="arm", stack=stack)
-# a.setExtensionEnabled(VFP_ENABLED)
-a.setData(stack, b"\x00" * 0x60000, True)
+a.map_region(stack, 0x60000, name="stack_area")
 filename = (
     "/home/bjk/Projects/archive/netgear_telnet/research_new/usr/sbin/telnetenabled"
 )
@@ -49,17 +48,8 @@ data = load_file(filename)
 elf_load(a, data)
 
 
-def strlength(data):
-    for i in range(255):
-        if data[i] == 0:
-            return i
-
-
 def cstring(uc, ptr):
-    tmp = uc.mem_read(ptr, 255)
-    length = strlength(tmp)
-    srcdat = tmp[:length]
-    return srcdat
+    return a.read_cstring(ptr, 255).encode("latin1")
 
 
 indataptr = pos
@@ -170,12 +160,7 @@ a.setTrace(
 end = 0x11758
 a.eFunc(0x115BC, end, [indataptr, len(indata)])
 a.showTrace()
-x = a.getReg(UC_ARM_REG_R0)
-# val=a.getData(addr=x,fmt='B',count=0xB0)
-# x=a.getReg(UC_ARM_REG_R1)
-# val2=a.getData(addr=x,fmt='B',count=0xB0)
-# print(val)
-# print(val2)
+x = a.getReg("R0")
 print(hex(x))  # 0x4018fc - 0x40190c
 # val2=a.getData(addr=0x4018fc,fmt='B',count=0xB0)
 # print(val2)

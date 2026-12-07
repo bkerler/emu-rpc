@@ -17,10 +17,7 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_X4,
 )
 
-from Library.architecture import TraceOptions
-
-from emulator import Emu
-from Library.memory import memrange
+from emu_rpc import Emu, TraceOptions, memrange
 
 # Standalone MT6878 ATF emulation example using the raw `atf.bin`.
 #
@@ -875,19 +872,17 @@ def _resolve_lk_crypto_hw_state() -> bytes:
     )
 
     setup_emu = _create_emulator()
-    setup_emu.setData(LK_CRYPTO_HW_INIT_PAGE, b"\x00" * LK_CRYPTO_HW_INIT_SIZE, True)
-    setup_emu.setData(CRYPTO_STATE_BASE, b"\x00" * CRYPTO_STATE_SIZE, True)
+    setup_emu.map_region(LK_CRYPTO_HW_INIT_PAGE, LK_CRYPTO_HW_INIT_SIZE, name="lk_init")
+    setup_emu.map_region(CRYPTO_STATE_BASE, CRYPTO_STATE_SIZE, name="crypto_state")
 
     ret = setup_emu.eFunc(
         address=LK_CRYPTO_HW_ENGINE_INIT,
         retAddr=SETUP_RET,
         args=[LK_CRYPTO_HW_INIT_PAGE, LK_CRYPTO_HW_INIT_SIZE],
     )
-    derive_func = int.from_bytes(bytes(setup_emu.mem_read(DERIVE_FUNC, 8)), "little")
-    secio_page = int.from_bytes(
-        bytes(setup_emu.mem_read(SECIO_SHARED_PAGE_PTR, 8)), "little"
-    )
-    secio_init = int.from_bytes(bytes(setup_emu.mem_read(SECIO_INIT_FLAG, 1)), "little")
+    derive_func = setup_emu.read_u64(DERIVE_FUNC)
+    secio_page = setup_emu.read_u64(SECIO_SHARED_PAGE_PTR)
+    secio_init = setup_emu.read_u8(SECIO_INIT_FLAG)
 
     if ret != 0:
         raise RuntimeError(
@@ -987,10 +982,10 @@ def main():
 
     crypto_state = _resolve_lk_crypto_hw_state()
     a = _create_emulator()
-    a.setData(LK_CRYPTO_HW_INIT_PAGE, b"\x00" * LK_CRYPTO_HW_INIT_SIZE, True)
+    a.map_region(LK_CRYPTO_HW_INIT_PAGE, LK_CRYPTO_HW_INIT_SIZE, name="lk_init")
     a.setData(CRYPTO_STATE_BASE, crypto_state, True)
     _seed_mmio_state()
-    a.setData(OUT_BUF, b"\x00" * OUT_LEN, True)
+    a.map_region(OUT_BUF, max(OUT_LEN, 0x1000), name="out_buf")
     a.setTrace(
         TraceOptions.TRACE_CODE
         | TraceOptions.TRACE_DATA_WRITE

@@ -13,6 +13,9 @@ SOURCE_FILES = (
     ROOT / "Library" / "mips.py",
     ROOT / "Library" / "x86.py",
     ROOT / "Library" / "elf.py",
+    ROOT / "Library" / "mmio.py",
+    ROOT / "Library" / "registers.py",
+    ROOT / "Library" / "sysregs.py",
 )
 
 

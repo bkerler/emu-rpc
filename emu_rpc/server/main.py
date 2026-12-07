@@ -33,6 +33,64 @@ def register_handler(cmd: str, handler):
     _HANDLERS[cmd] = handler
 
 
+def dispatch_command(ctx: Any, cmd: str, args: dict | None = None) -> Any:
+    """Dispatch one registered RPC command with optional per-call context routing."""
+    payload = dict(args or {})
+    target_ctx = payload.pop("context", None) if cmd not in (
+        "create",
+        "context_create",
+        "context_select",
+        "context_delete",
+        "load_profile",
+    ) else None
+    if cmd == "batch":
+        commands = payload.get("commands")
+        if not isinstance(commands, list):
+            raise ValueError("'commands' must be a list of {cmd, args} objects")
+        stop_on_error = bool(payload.get("stop_on_error", True))
+        results = []
+        for idx, item in enumerate(commands):
+            if not isinstance(item, dict) or "cmd" not in item:
+                raise ValueError(f"Batch entry {idx} requires a 'cmd' field")
+            sub_cmd = item["cmd"]
+            sub_args = item.get("args") or {}
+            if sub_cmd == "batch":
+                raise ValueError("Nested batch commands are not supported")
+            if sub_cmd not in _HANDLERS:
+                err_entry = {
+                    "index": idx,
+                    "cmd": sub_cmd,
+                    "ok": False,
+                    "error": "UnknownCommand",
+                    "message": f"Unknown command: {sub_cmd}",
+                }
+                results.append(err_entry)
+                if stop_on_error:
+                    return {"results": results, "completed": idx, "ok": False}
+                continue
+            try:
+                res = dispatch_command(ctx, sub_cmd, sub_args)
+                results.append({"index": idx, "cmd": sub_cmd, "ok": True, "result": res})
+            except Exception as err:
+                results.append(
+                    {
+                        "index": idx,
+                        "cmd": sub_cmd,
+                        "ok": False,
+                        "error": type(err).__name__,
+                        "message": str(err),
+                    }
+                )
+                if stop_on_error:
+                    return {"results": results, "completed": idx, "ok": False}
+        return {"results": results, "completed": len(results), "ok": True}
+
+    if target_ctx and hasattr(ctx, "use_context"):
+        with ctx.use_context(target_ctx):
+            return _HANDLERS[cmd](ctx, payload)
+    return _HANDLERS[cmd](ctx, payload)
+
+
 def _handle_connection(conn: socket.socket, ctx: Any, shutdown_event: threading.Event):
     """Handle a single client connection: read request, dispatch, send response."""
     try:
@@ -70,7 +128,7 @@ def _handle_connection(conn: socket.socket, ctx: Any, shutdown_event: threading.
             conn.sendall((json.dumps(response) + "\n").encode())
             shutdown_event.set()
             return
-        elif cmd in _HANDLERS:
+        elif cmd == "batch" or cmd in _HANDLERS:
             try:
                 if cmd == "stop_emu":
                     # Cancellation must be able to interrupt an emulate
@@ -80,7 +138,7 @@ def _handle_connection(conn: socket.socket, ctx: Any, shutdown_event: threading.
 
                     def _dispatch():
                         with _HANDLER_LOCK:
-                            return _HANDLERS[cmd](ctx, args)
+                            return dispatch_command(ctx, cmd, args)
 
                     if hasattr(ctx, "run_on_main_thread"):
                         result = ctx.run_on_main_thread(_dispatch)
@@ -102,7 +160,7 @@ def _handle_connection(conn: socket.socket, ctx: Any, shutdown_event: threading.
                 "id": req_id,
                 "ok": False,
                 "error": "UnknownCommand",
-                "message": f"Unknown command: {cmd}. Available: {sorted(list(_HANDLERS.keys()) + ['ping', 'stop'])}",
+                "message": f"Unknown command: {cmd}. Available: {sorted(list(_HANDLERS.keys()) + ['ping', 'stop', 'batch'])}",
             }
 
         conn.sendall((json.dumps(response) + "\n").encode())

@@ -20,9 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from Library.architecture import TraceOptions
-from Library.memory import memrange
-from emulator import Emu
+from emu_rpc import Emu, TraceOptions, memrange
 
 PRELOADER_PATH = Path(__file__).resolve().with_name("preloader") / "preloader_goya.bin"
 PRELOADER_BASE = 0x02001000
@@ -805,7 +803,7 @@ def build_emu(
         address - PRELOADER_BASE : address - PRELOADER_BASE + length
     ]
     emu.setData(PRELOADER_BASE, image)
-    emu.setData(SCRATCH_BASE, b"\x00" * 0x20000)
+    emu.map_region(SCRATCH_BASE, 0x20000, name="scratch")
     if trace:
         emu.setTrace(
             TraceOptions.TRACE_CODE

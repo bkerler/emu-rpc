@@ -25,10 +25,8 @@ from Cryptodome.Cipher import AES
 from elftools.elf.elffile import ELFFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from Library.memory import memrange
-
-from emulator import *
-from unicorn.arm_const import *
+from unicorn import UC_MEM_READ, UC_MEM_WRITE
+from emu_rpc import Emu, TraceOptions, memrange
 import hashlib
 import logging
 
@@ -715,11 +713,11 @@ a.set_filename(
     base=0x68000000,
     offset=0,
 )
-a.setData(0x100000, b"\x00" * 0x100000)
-a.setData(0x400000, b"\x00" * 0x40000)
-a.setData(0x800000, b"\x00" * 0x40000)
-a.setData(0x10017008, b"\x00\x00\x00\x00")
-a.setData(0x1000A000, b"\x00" * 0x100)
+a.map_region(0x100000, 0x100000, name="heap")
+a.map_region(0x400000, 0x40000, name="scratch1")
+a.map_region(0x800000, 0x40000, name="scratch2")
+a.map_region(0x1000A000, 0x1000, name="hacc_mmio")
+a.write_u32(0x10017008, 0)
 a.setTrace(
     TraceOptions.TRACE_CODE
     | TraceOptions.TRACE_DATA_WRITE
@@ -856,53 +854,52 @@ a.break_n_read(address=a.symbols["AES_init_ctx"]-1, register=UC_ARM_REG_R1, leng
 
 a.break_n_read(
     address=a.symbols["sej_aes_hw_init_5g"] - 1,
-    register=UC_ARM_REG_R3,
+    register="R3",
     name="sej_aes_hw_init_5g",
 )
-# a.break_n_read(address=0x68001d5a,register=UC_ARM_REG_R2, name="sej_aes_hw_init_5g_past")
 ptrfunc = 0x800000
-a.setData(ptrfunc, int.to_bytes(ptrfunc + 0x10 + 1, 4, "little"))
-a.setData(ptrfunc + 4, int.to_bytes(ptrfunc + 0x14 + 1, 4, "little"))
+a.write_u32(ptrfunc, ptrfunc + 0x10 + 1)
+a.write_u32(ptrfunc + 4, ptrfunc + 0x14 + 1)
 
 curarg = 0
 
 
 def read_data(uc, out, args):
     global curarg
-    pc = uc.reg_read(UC_ARM_REG_LR)
+    pc = a.LR()
     r0 = args.R0  # dataptr
     r1 = args.R1  # lenptr
     r0_v = in_data[curarg]
     r1_v = len(in_data[curarg])
-    uc.mem_write(r0, bytes(r0_v))
-    uc.mem_write(r1, int.to_bytes(r1_v, 4, "little"))
+    a.mem_write(r0, bytes(r0_v))
+    a.write_u32(r1, r1_v)
     print(f"read_data: {r0_v.hex()}, {hex(r1_v)} <= PC: {hex(pc)}")
     curarg += 1
     return 0
 
 
-a.hook(ptrfunc + 0x10, read_data, 2, False)
+a.hook(ptrfunc + 0x10, read_data, 2, False, name="read_data")
 
 count = 0
 
 
 def write_data(uc, out, args):
     global count
-    pc = uc.reg_read(UC_ARM_REG_LR)
+    pc = a.LR()
     r0 = args.R0  # dataptr
     r1 = args.R1  # lenptr
-    r0_v = uc.mem_read(r0, r1)
+    r0_v = a.mem_read(r0, r1)
     print(f"write_data: {r0_v.hex()} <= PC: {hex(pc)}")
     count += 1
     if count == 2:
         print(r0_v.hex())
         sys.stdout.flush()
-        uc.emu_stop()
+        a.stop()
         sys.exit(1)
     return 0
 
 
-a.hook(ptrfunc + 0x14, write_data, 2, False)
+a.hook(ptrfunc + 0x14, write_data, 2, False, name="write_data")
 
 
 sej_hw = a.symbols["cmd_sec_cfg_hw"]

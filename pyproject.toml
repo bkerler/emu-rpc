@@ -1,6 +1,6 @@
 [project]
 name = "emu-rpc"
-version = "0.1.0"
+version = "0.1.1"
 description = "Unicorn-based emulation framework with RPC and MCP servers"
 readme = "README.md"
 license = {text = "MIT"}

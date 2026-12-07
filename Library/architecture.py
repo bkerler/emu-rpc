@@ -223,6 +223,20 @@ class architecture(Logger):
         self.skip_pc = set()
         self.jump_addr = {}
         self.logBuffer = []
+        self.hook_counts = {}
+        self.hook_names = {}
+        self.trap_funcs = {}
+        self.last_trap = None
+        self._on_code_target = None
+
+    def _notify_code_target(self, address: int):
+        """Notify the owning Emu that a specific PC needs a code hook.
+
+        Usage:
+            _notify_code_target(address)
+        """
+        if callable(self._on_code_target):
+            self._on_code_target(address)
 
     def _init(self):
         """Apply deferred register initialization.
@@ -240,6 +254,7 @@ class architecture(Logger):
         """
         for breakpoint in breakpoints:
             self.breakpoints.append(breakpoint)
+            self._notify_code_target(breakpoint)
 
     def _create(self):
         """Create the Unicorn engine instance for this backend.
@@ -393,7 +408,7 @@ class architecture(Logger):
             self.print(f"Skipping: {hex(address)}:{name}")
             return retval
 
-        self.hook(address, skip, 8, False)
+        self.hook(address, skip, 8, False, name=name or f"stub_{address:#x}")
 
     def break_n_jump(self, from_address: int, to_address: int):
         """Jump to another PC when a given address is reached.
@@ -408,6 +423,7 @@ class architecture(Logger):
             breaktype=BreakType.JUMP, address=from_address, to_address=to_address
         )
         self.jump_addr[from_address] = pr
+        self._notify_code_target(from_address)
         return True
 
     def break_n_read(
@@ -435,6 +451,7 @@ class architecture(Logger):
             register_length=register_length,
         )
         self.jump_addr[address] = pr
+        self._notify_code_target(address)
         return True
 
     def break_n_write(
@@ -462,6 +479,7 @@ class architecture(Logger):
             data=data,
         )
         self.jump_addr[address] = pr
+        self._notify_code_target(address)
         return True
 
     def break_n_run_code(self, address: int, func):
@@ -475,6 +493,7 @@ class architecture(Logger):
         br = BreakHandler()
         pr = br.add(breaktype=BreakType.CODE, address=address, code=func)
         self.jump_addr[address] = pr
+        self._notify_code_target(address)
         return True
 
     def addTrace(self, logInfo):
@@ -805,14 +824,13 @@ class architecture(Logger):
                             f"Read Hook at PC: {hex(address)}, {bh.name} = {hex(uc.reg_read(bh.register))}"
                         )
                 elif bh.breaktype == BreakType.WRITE:
-                    if bh.data is not None and bh.offset is not None:
+                    if bh.data is not None and (bh.register is not None or bh.offset is not None):
                         if bh.register is not None:
-                            if isinstance(bh.data, int):
-                                uc.reg_write(
-                                    bh.register, int.to_bytes(bh.data, 4, "little")
-                                )
+                            if isinstance(bh.data, (bytes, bytearray)):
+                                reg_val = int.from_bytes(bh.data, "little")
                             else:
-                                uc.reg_write(bh.register, bh.data)
+                                reg_val = int(bh.data)
+                            uc.reg_write(bh.register, reg_val)
                         else:
                             if isinstance(bh.data, int):
                                 uc.mem_write(
@@ -833,8 +851,56 @@ class architecture(Logger):
                         return
             except Exception as err:
                 self.print(f"HookCode Error at PC {hex(address)}: {err}")
-        if address in self.altFunc.keys():
+        if address in self.trap_funcs:
+            trap_cfg = self.trap_funcs[address]
+            argc = trap_cfg["argc"]
+            name = trap_cfg["name"]
+            rsp = uc.reg_read(self.REG_SP)
+            if ra == 0:
+                ret_addr = unpack(self.pack_fmt, uc.mem_read(rsp, step))[0]
+                next_sp = rsp + step
+            else:
+                ret_addr = uc.reg_read(ra)
+                next_sp = rsp
+            call_args = []
+            for idx in range(argc):
+                if idx < len(rargs):
+                    call_args.append(int(uc.reg_read(rargs[idx])))
+                else:
+                    call_args.append(
+                        int(
+                            unpack(
+                                self.pack_fmt,
+                                uc.mem_read(next_sp + ((idx - len(rargs)) * step), step),
+                            )[0]
+                        )
+                    )
+            self.hook_counts[name] = self.hook_counts.get(name, 0) + 1
+            captured = None
+            capture = trap_cfg.get("capture")
+            if capture is not None:
+                captured = self._capture_trap_memory(uc, call_args, rsp, capture)
+            self.last_trap = {
+                "name": name,
+                "address": address,
+                "pc": address,
+                "lr": int(ret_addr),
+                "sp": int(rsp),
+                "resume_sp": int(next_sp),
+                "args": call_args,
+                "capture": captured,
+                "hits": self.hook_counts[name],
+            }
+            if self.emu is not None:
+                self.emu.active = False
+            uc.emu_stop()
+            return
+        if address in self.altFunc:
             func, argc, balance = self.altFunc[address]
+            hook_label = self.hook_names.get(address) or getattr(
+                func, "__name__", hex(address)
+            )
+            self.hook_counts[hook_label] = self.hook_counts.get(hook_label, 0) + 1
             try:
                 rsp = uc.reg_read(self.REG_SP)
                 if ra == 0:
@@ -921,14 +987,63 @@ class architecture(Logger):
                 sys.stdout.flush()
                 self.addTrace("alt exception: %s" % e)
 
-    def hook(self, address, func, argc, balance=False):
+    def _capture_trap_memory(self, uc, call_args, sp: int, capture: dict) -> dict:
+        """Capture bounded memory or a C-string when a trap hook fires.
+
+        Usage:
+            _capture_trap_memory(uc, call_args, sp, capture)
+        """
+        max_length = int(capture.get("max_length", 256))
+        if "sp_offset" in capture:
+            addr = sp + int(capture["sp_offset"])
+        else:
+            addr = call_args[int(capture["address_arg"])]
+        cap_type = capture.get("type", "bytes")
+        if cap_type == "cstring":
+            out = {"address": addr, "type": "cstring", "text": ""}
+            try:
+                raw = bytes(uc.mem_read(addr, max_length))
+                out["text"] = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
+            except Exception as err:
+                out["error"] = str(err)
+            return out
+        if capture.get("length_arg") is not None:
+            req_len = call_args[int(capture["length_arg"])]
+        else:
+            req_len = int(capture.get("length", max_length))
+        cap_len = min(max(0, req_len), max_length)
+        out = {"address": addr, "requested_length": req_len, "data": ""}
+        try:
+            out["data"] = bytes(uc.mem_read(addr, cap_len)).hex()
+        except Exception as err:
+            out["error"] = str(err)
+        return out
+
+    def trap_func(self, address: int, name: str = "", argc: int = 4, capture=None):
+        """Register a yielding trap hook that pauses emulation for inspection.
+
+        Usage:
+            trap_func(address, name="", argc=4, capture=None)
+        """
+        label = name or f"trap_{address:#x}"
+        self.trap_funcs[address] = {
+            "name": label,
+            "argc": argc,
+            "capture": capture,
+        }
+        self._notify_code_target(address)
+
+    def hook(self, address, func, argc, balance=False, name: str = ""):
         """Replace a call target with a Python callback.
 
         Usage:
-            hook(address, func, argc, balance=False)
+            hook(address, func, argc, balance=False, name="")
         """
         assert callable(func)
         self.altFunc[address] = (func, argc, balance)
+        if name:
+            self.hook_names[address] = name
+        self._notify_code_target(address)
 
     def skip(self, address: int):
         """Skip one instruction when a PC is reached.
@@ -937,6 +1052,20 @@ class architecture(Logger):
             skip(address)
         """
         self.skip_pc.add(address)
+        self._notify_code_target(address)
+
+    def all_code_targets(self) -> set[int]:
+        """Return every PC address that has an active breakpoint, skip, trap, or hook.
+
+        Usage:
+            all_code_targets()
+        """
+        targets = set(self.breakpoints)
+        targets.update(self.skip_pc)
+        targets.update(self.jump_addr.keys())
+        targets.update(self.altFunc.keys())
+        targets.update(self.trap_funcs.keys())
+        return targets
 
     def stop(self):
         """Stop the active Unicorn engine.

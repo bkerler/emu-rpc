@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from emu_rpc.server.main import register_handler
 from emu_rpc.server.context import _to_int
+from emu_rpc.server.main import register_handler
 
 
 def _handle_getReg(ctx, args: dict):
@@ -25,8 +25,9 @@ def _handle_dumpRegs(ctx, args: dict):
 
 
 def _handle_showRegs(ctx, args: dict):
-    ctx.emu.showRegs()
-    return {"status": "ok"}
+    regs = ctx.emu.dumpRegs()
+    formatted = ctx.emu.regs_to_string()
+    return {"status": "ok", "regs": regs, "formatted": formatted}
 
 
 def _handle_regs_to_string(ctx, args: dict):
@@ -35,16 +36,25 @@ def _handle_regs_to_string(ctx, args: dict):
 
 
 def _handle_PC(ctx, args: dict):
-    return {"pc": ctx.read_reg("PC")}
+    pc = ctx.read_reg("PC")
+    return {
+        "pc": pc,
+        "symbol": ctx.emu.symbolize(pc) if pc is not None else None,
+    }
 
 
 def _handle_LR(ctx, args: dict):
-    return {"lr": ctx.read_reg("LR")}
+    lr = ctx.read_reg("LR")
+    return {
+        "lr": lr,
+        "symbol": ctx.emu.symbolize(lr) if lr is not None else None,
+    }
 
 
 def _handle_dumpSP(ctx, args: dict):
-    ctx.emu.dumpSP()
-    return {"status": "ok"}
+    length = _to_int(args.get("length", 0x50)) or 0x50
+    out = ctx.emu.format_sp(length=length)
+    return {"status": "ok", **out}
 
 
 register_handler("getReg", _handle_getReg)

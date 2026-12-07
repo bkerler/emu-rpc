@@ -63,6 +63,12 @@ class Logger:
         Usage:
             print(*args)
         """
+        owner = self.emu
+        if owner is not None and getattr(owner, "quiet", False):
+            logs = getattr(owner, "_logs", None)
+            if logs is not None and owner is not self:
+                logs.append(" ".join(str(a) for a in args))
+            return
         if not self.logger:
             if hasattr(self.emu, "engine") and hasattr(self.emu.engine, "reg_read"):
                 lr = self.emu.LR()

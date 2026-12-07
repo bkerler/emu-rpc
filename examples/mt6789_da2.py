@@ -24,10 +24,8 @@ from ctypes import c_void_p, c_int
 from Cryptodome.Cipher import AES
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from Library.memory import memrange
-
-from emulator import *
-from unicorn.arm_const import *
+from unicorn import UC_MEM_READ, UC_MEM_WRITE
+from emu_rpc import Emu, TraceOptions, memrange
 import hashlib
 import logging
 
@@ -714,11 +712,11 @@ a.set_filename(
     base=0x40000000,
     offset=0,
 )
-a.setData(0x100000, b"\x00" * 0x100000)
-a.setData(0x400000, b"\x00" * 0x40000)
-a.setData(0x800000, b"\x00" * 0x40000)
-a.setData(0x10017008, b"\x00\x00\x00\x00")
-a.setData(0x1000A000, b"\x00" * 0x100)
+a.map_region(0x100000, 0x100000, name="heap")
+a.map_region(0x400000, 0x40000, name="scratch1")
+a.map_region(0x800000, 0x40000, name="scratch2")
+a.map_region(0x1000A000, 0x1000, name="hacc_mmio")
+a.write_u32(0x10017008, 0)
 a.setTrace(TraceOptions.TRACE_CODE)
 
 
@@ -833,84 +831,68 @@ def handle_regs(uc, access, address, size, value, pc):
 mr = memrange(start=0x10000000, end=0x12000000, func=handle_regs)
 a.set_mem_hook(mr)
 
-a.break_n_read(
-    address=0x4006E5D8, register=UC_ARM_REG_LR, name="SST_SEJ_Derive_AES_128_Key"
-)
-a.break_n_read(address=0x4006E52C, register=UC_ARM_REG_LR, name="sej_run_new")
-a.break_n_read(address=0x4006E6A8, register=UC_ARM_REG_LR, name="SST_ChipRK_Init")
-a.break_n_read(address=0x4006E6AC, register=UC_ARM_REG_LR, name="SST_Secure_Algo")
-a.break_n_read(address=0x4006E3D8, register=UC_ARM_REG_LR, name="sej_crypto")
-a.break_n_read(address=0x4006E3B0, register=UC_ARM_REG_LR, name="encrypt_func")
-a.break_n_read(address=0x4006E3C4, register=UC_ARM_REG_LR, name="decrypt_func")
-a.break_n_read(address=0x4006EAD4, register=UC_ARM_REG_R0, name="0x4006EAD4")
-a.break_n_read(address=0x4006DEF8, register=UC_ARM_REG_R2, name="sej_aes_hw_internal")
-a.break_n_read(address=0x4006DE94, register=UC_ARM_REG_R2, name="sej_aes_init")
-a.break_n_read(
-    address=0x4006DF20, register=UC_ARM_REG_R3, name="attr_in_sej_aes_hw_internal"
-)
+a.break_n_read(address=0x4006E5D8, register="LR", name="SST_SEJ_Derive_AES_128_Key")
+a.break_n_read(address=0x4006E52C, register="LR", name="sej_run_new")
+a.break_n_read(address=0x4006E6A8, register="LR", name="SST_ChipRK_Init")
+a.break_n_read(address=0x4006E6AC, register="LR", name="SST_Secure_Algo")
+a.break_n_read(address=0x4006E3D8, register="LR", name="sej_crypto")
+a.break_n_read(address=0x4006E3B0, register="LR", name="encrypt_func")
+a.break_n_read(address=0x4006E3C4, register="LR", name="decrypt_func")
+a.break_n_read(address=0x4006EAD4, register="R0", name="0x4006EAD4")
+a.break_n_read(address=0x4006DEF8, register="R2", name="sej_aes_hw_internal")
+a.break_n_read(address=0x4006DE94, register="R2", name="sej_aes_init")
+a.break_n_read(address=0x4006DF20, register="R3", name="attr_in_sej_aes_hw_internal")
 
 ptrfunc = 0x800000
-a.setData(ptrfunc, int.to_bytes(ptrfunc + 0x10, 4, "little"))
-a.setData(ptrfunc + 4, int.to_bytes(ptrfunc + 0x14, 4, "little"))
-
 curarg = 0
 
 
 def read_data(uc, out, args):
     global curarg
-    pc = uc.reg_read(UC_ARM_REG_LR)
-    r0 = args[0]  # dataptr
-    r1 = args[1]  # lenptr
+    pc = a.LR()
+    r0, r1 = args[0], args[1]
     r0_v = in_data[curarg]
     r1_v = len(in_data[curarg])
-    uc.mem_write(r0, bytes(r0_v))
-    uc.mem_write(r1, int.to_bytes(r1_v, 4, "little"))
+    a.mem_write(r0, bytes(r0_v))
+    a.write_u32(r1, r1_v)
     print(f"read_data: {r0_v.hex()}, {hex(r1_v)} <= PC: {hex(pc)}")
     curarg += 1
     return 0
 
-
-a.hook(ptrfunc + 0x10, read_data, 2, False)
 
 count = 0
 
 
 def write_data(uc, out, args):
     global count
-    pc = uc.reg_read(UC_ARM_REG_LR)
-    r0 = args[0]  # dataptr
-    r1 = args[1]  # lenptr
-    r0_v = uc.mem_read(r0, r1)
+    pc = a.LR()
+    r0, r1 = args[0], args[1]
+    r0_v = a.mem_read(r0, r1)
     print(f"write_data: {r0_v.hex()} <= PC: {hex(pc)}")
     count += 1
     if count == 2:
         r0_dec = data_dec(r0_v)
         print(r0_dec.hex())
         sys.stdout.flush()
-        uc.emu_stop()
+        a.stop()
     return 0
 
 
-a.hook(ptrfunc + 0x14, write_data, 2, False)
+a.create_vtable(ptrfunc, ptrfunc + 0x10, {0: read_data, 4: write_data}, slots=2, argc=2)
 
 
 def memcmp(uc, out, args):
     global curarg
-    pc = uc.reg_read(UC_ARM_REG_LR)
-    r0 = args[0]  # dataptr1
-    r1 = args[1]  # dataptr2
-    r2 = args[2]  # lenptr
-    data1 = uc.mem_read(r0, r2)
-    data2 = uc.mem_read(r1, r2)
+    pc = a.LR()
+    r0, r1, r2 = args[0], args[1], args[2]
+    data1 = a.mem_read(r0, r2)
+    data2 = a.mem_read(r1, r2)
     print(f"memcmp: len{hex(r2)}: {data1.hex()}, {data2.hex()} <= PC: {hex(pc)}")
     curarg += 1
-    if data1 == data2:
-        return 0
-    else:
-        return 2
+    return 0 if data1 == data2 else 2
 
 
-a.hook(0x40070428, memcmp, 4, False)
+a.hook(0x40070428, memcmp, 4, False, name="memcmp")
 
 pos = 0x400000
 
@@ -918,23 +900,22 @@ pos = 0x400000
 def malloc(uc, out, args):
     r0 = args[0]
     global pos
-    pc = uc.reg_read(UC_ARM_REG_LR)
+    pc = a.LR()
     destptr = pos
     pos += r0
-    uc.mem_write(destptr, r0 * b"\x00")
+    a.mem_write(destptr, r0 * b"\x00")
     print(f"malloc: L:%d => %08X, pc : {hex(pc)}" % (r0, destptr))
     return destptr
 
 
-a.hook(0x40009A64, malloc, 2, False)
+a.hook(0x40009A64, malloc, 2, False, name="malloc")
 
 
 def free(uc, out, args):
-    pc = uc.reg_read(UC_ARM_REG_LR)
-    print(f"free: {hex(pc)}")
+    print(f"free: {hex(a.LR())}")
 
 
-a.hook(0x40009AB8, free, 1, False)
+a.hook(0x40009AB8, free, 1, False, name="free")
 
 PND_CMD100FF = 0x4006E7E8
 a.eFunc(address=PND_CMD100FF, retAddr=0x4006EB94, args=[ptrfunc])

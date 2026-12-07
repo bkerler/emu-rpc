@@ -82,7 +82,7 @@ def disasm(count, ql: Qiling, address: int, size: int):
             return "{:08X}\t{:08X}: {:24s} {:10s} {:16s}".format(
                 count[0], i.address, spaced_hex(buf), i.mnemonic, i.op_str
             )
-    except:
+    except Exception:
         import traceback
 
         print(traceback.format_exc())
@@ -99,7 +99,7 @@ def trace_cb(ql: Qiling, address: int, size: int, count):
     if args.reg:
         try:
             rtn += dump_regs(ql)
-        except:
+        except Exception:
             import traceback
             print(traceback.format_exc())
     """

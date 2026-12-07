@@ -202,6 +202,8 @@ class TestTraceMonitorInstallation(unittest.TestCase):
         engine.hook_add.assert_called_once_with(
             UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
             emu.memory.hook_monitor_mem,
+            begin=0x1000,
+            end=0x1010,
         )
 
 

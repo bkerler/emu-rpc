@@ -2,10 +2,12 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from emulator import *
 import hashlib
 from binascii import hexlify
-from unicorn.arm_const import *
+from struct import pack
+
+from emu_rpc import TraceOptions
+from emulator import BinjaEmu
 
 passwd = b"Excitedstreet320"
 http_passwd_digest = bytes(hashlib.sha256(passwd).hexdigest().lower(), "utf-8")
@@ -28,26 +30,16 @@ a.set_filename(
     offset=0,
 )
 
-a.setData(0x10000, b"\x00" * 0x20000, True)
-# a.setData(0x56516000,b"\x00"*0x5000, True)
-a.setData(0xC221000, b"\x00" * 0x1000, True)
-
-
-def strlength(data):
-    for i in range(255):
-        if data[i] == 0:
-            return i
+a.map_region(0x10000, 0x20000, name="ram_lo")
+a.map_region(0xC221000, 0x1000, name="passwd_buf")
 
 
 def cstring(uc, ptr):
-    tmp = uc.mem_read(ptr, 255)
-    length = strlength(tmp)
-    srcdat = tmp[:length]
-    return srcdat
+    return a.read_cstring(ptr, 255).encode("latin1")
 
 
 indataptr = 0x300000
-a.setData(indataptr, b"\x00" * 0x1000, True)
+a.map_region(indataptr, 0x1000, name="indata")
 
 
 def memset(uc, out, args):
@@ -161,12 +153,8 @@ a.hook(0x56555BB0, close, 1, False)
 
 
 def snprintf(uc, out, args):
-    data = uc.mem_read(args[2], 0x100)
-    datalen = strlength(data)
-    data = data[:datalen]
-    buffer1 = uc.mem_read(args[3], 0x80)
-    blen = strlength(buffer1)
-    buffer1 = buffer1[:blen]
+    data = cstring(uc, args[2])
+    buffer1 = cstring(uc, args[3])
     retval = data % buffer1
     try:
         uc.mem_write(args[0], bytes(retval))
@@ -183,7 +171,7 @@ a.hook(0x56555A30, snprintf, 4, False)
 
 def read_file(uc, out, args):
     print("read_file")
-    uc.reg_write(UC_ARM_REG_R0, 0xC221000)
+    a.setReg("R0", 0xC221000)
     pad = (0x7F - len(http_passwd_digest)) * b"\x00"
     uc.mem_write(0xC221000, http_passwd_digest + pad)
     return 0xC221000
@@ -193,26 +181,26 @@ a.hook(0x56556FE4, read_file, 1, False)
 
 a.break_n_read(
     address=0x56557650,
-    register=UC_ARM_REG_R1,
-    register_length=UC_ARM_REG_R2,
+    register="R1",
+    register_length="R2",
     name="md5_update(data)",
 )
 a.break_n_read(
     address=0x56557660,
-    register=UC_ARM_REG_R1,
-    register_length=UC_ARM_REG_R2,
+    register="R1",
+    register_length="R2",
     name="md5_final(hash)",
 )
 a.break_n_read(
     address=0x56557690,
-    register=UC_ARM_REG_R1,
-    register_length=UC_ARM_REG_R2,
+    register="R1",
+    register_length="R2",
     name="blowfish_key",
 )
 a.break_n_read(
     address=0x565576A4,
-    register=UC_ARM_REG_R1,
-    register_length=UC_ARM_REG_R3,
+    register="R1",
+    register_length="R3",
     name="blowfish_data",
 )
 """

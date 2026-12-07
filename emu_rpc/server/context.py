@@ -1,11 +1,15 @@
-"""Emulator context wrapper for emu-rpc."""
+"""Emulator context wrapper for emu-rpc with multi-context and symbol support."""
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from Library.registers import REG_MAPS as _REG_MAPS
+from Library.registers import resolve_reg_name
 
 try:
     from unicorn import (
@@ -25,6 +29,8 @@ def _to_int(value) -> int | None:
     """Normalize a JSON argument to an integer."""
     if value is None:
         return None
+    if isinstance(value, bool):
+        return int(value)
     if isinstance(value, int):
         return value
     if isinstance(value, float):
@@ -62,101 +68,6 @@ def _from_bytes(value: bytes | bytearray) -> str:
     return value
 
 
-def _build_reg_map() -> dict[str, dict[str, int]]:
-    """Dynamically build register name -> constant mappings."""
-    maps: dict[str, dict[str, int]] = {}
-    if not HAS_UNICORN:
-        return maps
-
-    import unicorn.arm_const as arm
-    import unicorn.arm64_const as arm64
-    import unicorn.mips_const as mips
-    import unicorn.x86_const as x86
-
-    maps["arm"] = {}
-    for i in range(16):
-        name = f"R{i}"
-        const = getattr(arm, f"UC_ARM_REG_R{i}", None)
-        if const is not None:
-            maps["arm"][name] = const
-    maps["arm"].update(
-        {
-            "SP": arm.UC_ARM_REG_SP,
-            "LR": arm.UC_ARM_REG_LR,
-            "PC": arm.UC_ARM_REG_PC,
-            "CPSR": arm.UC_ARM_REG_CPSR,
-        }
-    )
-
-    maps["aarch64"] = {}
-    for i in range(30):
-        name = f"X{i}"
-        const = getattr(arm64, f"UC_ARM64_REG_X{i}", None)
-        if const is not None:
-            maps["aarch64"][name] = const
-    maps["aarch64"].update(
-        {
-            "X30": arm64.UC_ARM64_REG_X30,
-            "SP": arm64.UC_ARM64_REG_SP,
-            "LR": arm64.UC_ARM64_REG_LR,
-            "PC": arm64.UC_ARM64_REG_PC,
-            "FP": arm64.UC_ARM64_REG_FP,
-        }
-    )
-
-    maps["x86_32"] = {}
-    for name in ["EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP", "EIP"]:
-        const = getattr(x86, f"UC_X86_REG_{name}", None)
-        if const is not None:
-            maps["x86_32"][name] = const
-
-    maps["x86_64"] = {}
-    for name in [
-        "RAX",
-        "RBX",
-        "RCX",
-        "RDX",
-        "RSI",
-        "RDI",
-        "RBP",
-        "RSP",
-        "RIP",
-        "R8",
-        "R9",
-        "R10",
-        "R11",
-        "R12",
-        "R13",
-        "R14",
-        "R15",
-    ]:
-        const = getattr(x86, f"UC_X86_REG_{name}", None)
-        if const is not None:
-            maps["x86_64"][name] = const
-    # Common aliases used by the RPC execution handlers.
-    maps["x86_64"]["PC"] = x86.UC_X86_REG_RIP
-    maps["x86_64"]["SP"] = x86.UC_X86_REG_RSP
-
-    maps["mips"] = {}
-    for i in range(32):
-        name = f"GPR{i}"
-        const = getattr(mips, f"UC_MIPS_REG_{i}", None)
-        if const is not None:
-            maps["mips"][name] = const
-    maps["mips"].update(
-        {
-            "SP": mips.UC_MIPS_REG_SP,
-            "PC": mips.UC_MIPS_REG_PC,
-            "LR": mips.UC_MIPS_REG_RA,
-        }
-    )
-
-    return maps
-
-
-_REG_MAPS = _build_reg_map()
-
-
 @dataclass
 class ProgramInfo:
     """Metadata for a loaded binary."""
@@ -168,13 +79,132 @@ class ProgramInfo:
 
 
 class EmuContext:
-    """Context wrapper for emulator operations."""
+    """Multi-context wrapper for emulator operations."""
 
     def __init__(self, session):
         self.session = session
-        self.emu = None
         self._lock = threading.RLock()
-        self._pending_mem_maps = []
+        self._contexts: dict[str, dict[str, Any]] = {}
+        self.active_context = "default"
+        self._ensure_context("default")
+
+    def _ensure_context(self, name: str) -> dict[str, Any]:
+        if name not in self._contexts:
+            self._contexts[name] = {
+                "emu": None,
+                "pending_mem_maps": [],
+                "rpc_hook_sequences": {},
+                "rpc_call_recorders": {},
+            }
+        return self._contexts[name]
+
+    @property
+    def _slot(self) -> dict[str, Any]:
+        return self._ensure_context(self.active_context)
+
+    @property
+    def emu(self):
+        return self._slot["emu"]
+
+    @emu.setter
+    def emu(self, value) -> None:
+        self._slot["emu"] = value
+
+    @property
+    def _pending_mem_maps(self) -> list:
+        return self._slot["pending_mem_maps"]
+
+    @_pending_mem_maps.setter
+    def _pending_mem_maps(self, value: list) -> None:
+        self._slot["pending_mem_maps"] = value
+
+    @property
+    def _rpc_hook_sequences(self) -> dict:
+        return self._slot["rpc_hook_sequences"]
+
+    @_rpc_hook_sequences.setter
+    def _rpc_hook_sequences(self, value: dict) -> None:
+        self._slot["rpc_hook_sequences"] = value
+
+    @property
+    def _rpc_call_recorders(self) -> dict:
+        return self._slot["rpc_call_recorders"]
+
+    @_rpc_call_recorders.setter
+    def _rpc_call_recorders(self, value: dict) -> None:
+        self._slot["rpc_call_recorders"] = value
+
+    def create_context(self, name: str, select: bool = True) -> dict[str, Any]:
+        """Create a named context slot and optionally make it active."""
+        if not name or not isinstance(name, str):
+            raise ValueError("Context name must be a non-empty string")
+        self._ensure_context(name)
+        if select:
+            self.active_context = name
+        return {"context": name, "active": self.active_context}
+
+    def select_context(self, name: str) -> dict[str, Any]:
+        """Switch the active context to an existing named context."""
+        if name not in self._contexts:
+            raise KeyError(f"Unknown context: {name}")
+        self.active_context = name
+        return {"context": name, "active": self.active_context}
+
+    def delete_context(self, name: str) -> dict[str, Any]:
+        """Delete a named context slot."""
+        if name not in self._contexts:
+            raise KeyError(f"Unknown context: {name}")
+        if name == "default" and len(self._contexts) == 1:
+            self._contexts["default"]["emu"] = None
+            self._contexts["default"]["pending_mem_maps"].clear()
+            self._contexts["default"]["rpc_hook_sequences"].clear()
+            self._contexts["default"]["rpc_call_recorders"].clear()
+            return {"deleted": name, "active": self.active_context}
+        del self._contexts[name]
+        if self.active_context == name:
+            self.active_context = next(iter(self._contexts))
+        return {"deleted": name, "active": self.active_context}
+
+    def list_contexts(self) -> dict[str, Any]:
+        """Return metadata for all named contexts."""
+        items = {}
+        for name, slot in sorted(self._contexts.items()):
+            emu = slot["emu"]
+            items[name] = {
+                "ready": emu is not None,
+                "arch": getattr(emu, "_arch_name", None) if emu is not None else None,
+                "mode": getattr(emu, "_mode_name", None) if emu is not None else None,
+                "pc": (
+                    emu.PC()
+                    if emu is not None and emu.emu.engine is not None
+                    else None
+                ),
+            }
+        return {"active": self.active_context, "contexts": items}
+
+    def get_context_emu(self, name: str):
+        """Return the Emu instance for a named context."""
+        if name not in self._contexts:
+            raise KeyError(f"Unknown context: {name}")
+        emu = self._contexts[name]["emu"]
+        if emu is None:
+            raise RuntimeError(f"Context {name!r} has no emulator instance")
+        return emu
+
+    @contextlib.contextmanager
+    def use_context(self, name: str | None):
+        """Temporarily switch active context for one RPC call."""
+        if not name or name == self.active_context:
+            yield
+            return
+        if name not in self._contexts:
+            raise KeyError(f"Unknown context: {name}")
+        previous = self.active_context
+        self.active_context = name
+        try:
+            yield
+        finally:
+            self.active_context = previous
 
     def queue_mem_map(self, address: int, size: int, perms: int):
         """Queue a mem_map for application after the engine is created."""
@@ -188,8 +218,17 @@ class EmuContext:
             self.emu.mem_map(address, size, perms)
         self._pending_mem_maps.clear()
 
-    def resolve_address(self, addr_str) -> int:
-        """Parse a hex/decimal address string into an integer."""
+    def resolve_address(self, addr_str) -> int | None:
+        """Parse an integer, hex string, or 'symbol[+offset]' expression."""
+        if addr_str is None:
+            return None
+        if isinstance(addr_str, int):
+            return addr_str
+        if self.emu is not None and hasattr(self.emu, "resolve_addr"):
+            try:
+                return self.emu.resolve_addr(addr_str)
+            except ValueError:
+                pass
         return _to_int(addr_str)
 
     def resolve_reg(self, reg) -> int:
@@ -198,32 +237,7 @@ class EmuContext:
             return reg
         if self.emu is None:
             raise RuntimeError("No emulator instance. Call 'create' first.")
-        name = str(reg).upper()
-        arch = self.emu.emu.arch
-        mode = self.emu.emu.mode
-        key: str | None = None
-        if arch == UC_ARCH_ARM:
-            key = "arm"
-        elif arch == UC_ARCH_ARM64:
-            key = "aarch64"
-        elif arch == UC_ARCH_X86:
-            key = "x86_64" if mode == UC_MODE_64 else "x86_32"
-        elif arch == UC_ARCH_MIPS:
-            key = "mips"
-
-        if key and key in _REG_MAPS:
-            if name in _REG_MAPS[key]:
-                return _REG_MAPS[key][name]
-
-        # Fallback: try to resolve as a Unicorn constant name directly
-        try:
-            import unicorn
-
-            return getattr(unicorn, name)
-        except AttributeError:
-            pass
-
-        raise ValueError(f"Unknown register: {reg} for arch {key}")
+        return resolve_reg_name(self.emu.emu.arch, self.emu.emu.mode, reg)
 
     def read_reg(self, reg) -> int | None:
         """Read a register from the active engine or queued register state."""

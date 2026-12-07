@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
+from Library.memory import map_missing_pages, memrange
+from Library.registers import resolve_reg_name
+from emu_rpc.server.context import _from_bytes, _to_bytes, _to_int
 from emu_rpc.server.main import register_handler
-from emu_rpc.server.context import _to_int, _to_bytes
-from Library.memory import memrange
 
 
-def _resolve_script_address(value, args, argc: int) -> int:
+def _resolve_addr(ctx, value):
+    if value is None:
+        return None
+    if hasattr(ctx, "resolve_address"):
+        return ctx.resolve_address(value)
+    if getattr(ctx, "emu", None) is not None and hasattr(ctx.emu, "resolve_addr") and isinstance(value, str):
+        return ctx.emu.resolve_addr(value)
+    return _to_int(value)
+
+
+def _addr_mask(backend) -> int:
+    return 0xFFFFFFFFFFFFFFFF if getattr(backend, "step", 4) == 8 else 0xFFFFFFFF
+
+
+def _resolve_script_address(value, args, argc: int, mask: int = 0xFFFFFFFFFFFFFFFF) -> int:
     """Resolve a fixed address or an argument-relative address."""
     if isinstance(value, dict):
         if set(value) - {"arg", "offset"} or "arg" not in value:
@@ -18,7 +33,7 @@ def _resolve_script_address(value, args, argc: int) -> int:
         offset = _to_int(value.get("offset", 0))
         if arg_index is None or not 0 <= arg_index < argc:
             raise ValueError(f"Script address argument index must be in [0, {argc})")
-        return (args[arg_index] + offset) & 0xFFFFFFFF
+        return (args[arg_index] + offset) & mask
     address = _to_int(value)
     if address is None:
         raise ValueError(
@@ -43,25 +58,7 @@ def _resolve_script_value(value, args, argc: int, label: str) -> int:
 
 def _map_missing_pages(engine, address: int, length: int) -> None:
     """Map only the page gaps needed to cover a dynamic transfer destination."""
-    if length <= 0:
-        return
-    page_size = 0x1000
-    start = address & ~(page_size - 1)
-    end = (address + length + page_size - 1) & ~(page_size - 1)
-    cursor = start
-    for region_start, region_end, _permissions in sorted(engine.mem_regions()):
-        region_end += 1  # Unicorn reports inclusive end addresses.
-        if region_end <= cursor:
-            continue
-        if region_start >= end:
-            break
-        if region_start > cursor:
-            engine.mem_map(cursor, region_start - cursor)
-        cursor = max(cursor, min(end, region_end))
-        if cursor >= end:
-            return
-    if cursor < end:
-        engine.mem_map(cursor, end - cursor)
+    map_missing_pages(engine, address, length)
 
 
 def _normalize_hook_actions(actions, argc: int):
@@ -75,8 +72,12 @@ def _normalize_hook_actions(actions, argc: int):
             "retval",
             "when",
             "skip_retval",
+            "stop",
         }:
             raise ValueError(f"Action {action_index} contains an unsupported field")
+        stop_after = action.get("stop", False)
+        if type(stop_after) is not bool:
+            raise ValueError(f"Action {action_index} 'stop' must be a boolean")
         operations = action.get("operations", [])
         if not isinstance(operations, list):
             raise ValueError(f"Action {action_index} 'operations' must be a list")
@@ -365,6 +366,62 @@ def _normalize_hook_actions(actions, argc: int):
                 normalized_operations.append(
                     ("fill", destination, value, length, map_destination)
                 )
+            elif "write_reg" in operation:
+                wr = operation["write_reg"]
+                if not isinstance(wr, dict) or set(wr) != {"reg", "value"}:
+                    raise ValueError("A script write_reg requires 'reg' and 'value'")
+                normalized_operations.append(("write_reg", wr["reg"], wr["value"]))
+            elif "channel_read" in operation:
+                cr = operation["channel_read"]
+                required = {"channel", "destination", "length"}
+                if (
+                    not isinstance(cr, dict)
+                    or not required.issubset(cr)
+                    or set(cr) - required - {"out_length_address", "map_destination"}
+                ):
+                    raise ValueError(
+                        "A script channel_read requires 'channel', 'destination', 'length'"
+                    )
+                normalized_operations.append(
+                    (
+                        "channel_read",
+                        str(cr["channel"]),
+                        cr["destination"],
+                        cr["length"],
+                        cr.get("out_length_address"),
+                        bool(cr.get("map_destination", False)),
+                    )
+                )
+            elif "channel_write" in operation:
+                cw = operation["channel_write"]
+                if not isinstance(cw, dict) or set(cw) != {"channel", "source", "length"}:
+                    raise ValueError(
+                        "A script channel_write requires 'channel', 'source', 'length'"
+                    )
+                normalized_operations.append(
+                    ("channel_write", str(cw["channel"]), cw["source"], cw["length"])
+                )
+            elif "blob_copy" in operation:
+                bc = operation["blob_copy"]
+                required = {"blob", "destination", "offset", "length"}
+                if (
+                    not isinstance(bc, dict)
+                    or not required.issubset(bc)
+                    or set(bc) - required - {"map_destination"}
+                ):
+                    raise ValueError(
+                        "A script blob_copy requires 'blob', 'destination', 'offset', 'length'"
+                    )
+                normalized_operations.append(
+                    (
+                        "blob_copy",
+                        str(bc["blob"]),
+                        bc["destination"],
+                        bc["offset"],
+                        bc["length"],
+                        bool(bc.get("map_destination", False)),
+                    )
+                )
             else:
                 raise ValueError(f"Unknown script operation in action {action_index}")
 
@@ -388,12 +445,12 @@ def _normalize_hook_actions(actions, argc: int):
                 raise ValueError(
                     f"Action {action_index} retval must be an integer or argument reference"
                 )
-        normalized.append((normalized_operations, retval, condition, skip_retval))
+        normalized.append((normalized_operations, retval, condition, skip_retval, stop_after))
     return normalized
 
 
 def _handle_hook_sequence(ctx, args: dict):
-    address = _to_int(args.get("address"))
+    address = _resolve_addr(ctx, args.get("address"))
     argc = _to_int(args.get("argc", 4))
     if address is None:
         raise ValueError("'address' is required")
@@ -408,7 +465,7 @@ def _handle_hook_sequence(ctx, args: dict):
     name = args.get("name", "scripted_hook")
     actions = _normalize_hook_actions(args.get("actions"), argc)
     counter_address = (
-        _to_int(args.get("counter_address")) if "counter_address" in args else None
+        _resolve_addr(ctx, args.get("counter_address")) if "counter_address" in args else None
     )
     state = {
         "calls": 0,
@@ -425,7 +482,7 @@ def _handle_hook_sequence(ctx, args: dict):
         state["conditional_skips"] = 0
     has_stream_actions = any(
         operation[0] == "stream_copy"
-        for operations, _retval, _condition, _skip_retval in actions
+        for operations, _retval, _condition, _skip_retval, _stop in actions
         for operation in operations
     )
     stream_cursors = {}
@@ -471,7 +528,8 @@ def _handle_hook_sequence(ctx, args: dict):
         else:
             action_index = action_cursor
 
-        operations, retval, condition, skip_retval = actions[action_index]
+        operations, retval, condition, skip_retval, stop_after = actions[action_index]
+        mask = _addr_mask(backend)
         action_complete = True
         if condition is not None:
             comparison, argument_index, expected = condition
@@ -499,7 +557,7 @@ def _handle_hook_sequence(ctx, args: dict):
                 if operation[0] == "write":
                     _, target, data = operation
                     target_address = _resolve_script_address(
-                        target, callback_args, argc
+                        target, callback_args, argc, mask
                     )
                     operation_details = {
                         "type": "write",
@@ -510,10 +568,10 @@ def _handle_hook_sequence(ctx, args: dict):
                 elif operation[0] == "copy":
                     _, destination, source, length = operation
                     destination_address = _resolve_script_address(
-                        destination, callback_args, argc
+                        destination, callback_args, argc, mask
                     )
                     source_address = _resolve_script_address(
-                        source, callback_args, argc
+                        source, callback_args, argc, mask
                     )
                     operation_details = {
                         "type": "copy",
@@ -534,13 +592,13 @@ def _handle_hook_sequence(ctx, args: dict):
                         map_destination,
                     ) = operation
                     destination_address = _resolve_script_address(
-                        destination, callback_args, argc
+                        destination, callback_args, argc, mask
                     )
                     source_address = _resolve_script_address(
-                        source, callback_args, argc
+                        source, callback_args, argc, mask
                     )
                     capacity_address = _resolve_script_address(
-                        capacity_pointer, callback_args, argc
+                        capacity_pointer, callback_args, argc, mask
                     )
                     stream_state = stream_cursors.setdefault(
                         action_index,
@@ -632,7 +690,7 @@ def _handle_hook_sequence(ctx, args: dict):
                 elif operation[0] == "assert":
                     _, target, expected = operation
                     target_address = _resolve_script_address(
-                        target, callback_args, argc
+                        target, callback_args, argc, mask
                     )
                     operation_details = {
                         "type": "assert",
@@ -647,10 +705,10 @@ def _handle_hook_sequence(ctx, args: dict):
                             f"Memory assertion failed at {target_address:#x}: "
                             f"expected {expected.hex()}, got {actual.hex()}"
                         )
-                else:
+                elif operation[0] == "fill":
                     _, destination, value, length, map_destination = operation
                     destination_address = _resolve_script_address(
-                        destination, callback_args, argc
+                        destination, callback_args, argc, mask
                     )
                     fill_value = _resolve_script_value(
                         value, callback_args, argc, "fill value"
@@ -682,6 +740,68 @@ def _handle_hook_sequence(ctx, args: dict):
                             destination_address + offset,
                             chunk[: min(len(chunk), fill_length - offset)],
                         )
+                elif operation[0] == "write_reg":
+                    _, reg_name, reg_val = operation
+                    resolved_reg = resolve_reg_name(backend.arch, backend.mode, reg_name)
+                    resolved_val = _resolve_script_value(
+                        reg_val, callback_args, argc, "write_reg value"
+                    )
+                    operation_details = {
+                        "type": "write_reg",
+                        "reg": reg_name,
+                        "value": resolved_val,
+                    }
+                    backend.engine.reg_write(resolved_reg, resolved_val)
+                elif operation[0] == "channel_read":
+                    _, ch_name, dst_spec, len_spec, out_len_spec, map_dest = operation
+                    dst_addr = _resolve_script_address(dst_spec, callback_args, argc, mask)
+                    req_len = _resolve_script_value(len_spec, callback_args, argc, "channel_read length")
+                    blob = ctx.emu.channel_pop(ch_name, max_len=req_len)
+                    operation_details = {
+                        "type": "channel_read",
+                        "channel": ch_name,
+                        "destination": dst_addr,
+                        "length": len(blob),
+                    }
+                    if blob:
+                        if map_dest:
+                            _map_missing_pages(backend.engine, dst_addr, len(blob))
+                        backend.engine.mem_write(dst_addr, blob)
+                    if out_len_spec is not None:
+                        out_len_addr = _resolve_script_address(out_len_spec, callback_args, argc, mask)
+                        backend.engine.mem_write(out_len_addr, len(blob).to_bytes(4, "little"))
+                elif operation[0] == "channel_write":
+                    _, ch_name, src_spec, len_spec = operation
+                    src_addr = _resolve_script_address(src_spec, callback_args, argc, mask)
+                    write_len = _resolve_script_value(len_spec, callback_args, argc, "channel_write length")
+                    operation_details = {
+                        "type": "channel_write",
+                        "channel": ch_name,
+                        "source": src_addr,
+                        "length": write_len,
+                    }
+                    data = bytes(backend.engine.mem_read(src_addr, write_len)) if write_len else b""
+                    ctx.emu.channel_push(ch_name, data)
+                elif operation[0] == "blob_copy":
+                    _, blob_name, dst_spec, off_spec, len_spec, map_dest = operation
+                    dst_addr = _resolve_script_address(dst_spec, callback_args, argc, mask)
+                    off_val = _resolve_script_value(off_spec, callback_args, argc, "blob_copy offset")
+                    len_val = _resolve_script_value(len_spec, callback_args, argc, "blob_copy length")
+                    blob_data = ctx.emu._blobs.get(blob_name)
+                    if blob_data is None:
+                        raise KeyError(f"Unknown blob: {blob_name}")
+                    chunk = blob_data[off_val : off_val + len_val]
+                    operation_details = {
+                        "type": "blob_copy",
+                        "blob": blob_name,
+                        "destination": dst_addr,
+                        "offset": off_val,
+                        "length": len(chunk),
+                    }
+                    if chunk:
+                        if map_dest:
+                            _map_missing_pages(backend.engine, dst_addr, len(chunk))
+                        backend.engine.mem_write(dst_addr, chunk)
         except Exception as error:
             state["errors"].append(
                 {
@@ -700,9 +820,11 @@ def _handle_hook_sequence(ctx, args: dict):
             and action_complete
         ):
             action_cursor += 1
+        if stop_after:
+            ctx.emu.stop()
         return _resolve_script_value(retval, callback_args, argc, "retval")
 
-    ctx.emu.hook(address=address, func=scripted_hook, argc=argc, balance=False)
+    ctx.emu.hook(address=address, func=scripted_hook, argc=argc, balance=False, name=name)
     if not hasattr(ctx, "_rpc_hook_sequences"):
         ctx._rpc_hook_sequences = {}
     ctx._rpc_hook_sequences[address] = state
@@ -710,7 +832,7 @@ def _handle_hook_sequence(ctx, args: dict):
 
 
 def _handle_hook_sequence_status(ctx, args: dict):
-    address = _to_int(args.get("address"))
+    address = _resolve_addr(ctx, args.get("address"))
     state = getattr(ctx, "_rpc_hook_sequences", {}).get(address)
     if state is None:
         raise ValueError(f"No scripted hook registered at {address:#x}")
@@ -719,9 +841,13 @@ def _handle_hook_sequence_status(ctx, args: dict):
 
 def _handle_record_calls(ctx, args: dict):
     """Record register arguments at a function entry without changing execution."""
-    address = _to_int(args.get("address"))
+    address = _resolve_addr(ctx, args.get("address"))
     argc = _to_int(args.get("argc", 4))
     max_events = _to_int(args.get("max_events", 256))
+    stop_on_hit = bool(args.get("stop_on_hit", False))
+    uart_char_arg = (
+        _to_int(args.get("uart_char_arg")) if "uart_char_arg" in args else None
+    )
     if address is None:
         raise ValueError("'address' is required")
     if ctx.emu is None or ctx.emu.emu is None:
@@ -734,27 +860,41 @@ def _handle_record_calls(ctx, args: dict):
         )
     if max_events is None or not 1 <= max_events <= 10000:
         raise ValueError("'max_events' must be between 1 and 10000")
+    if uart_char_arg is not None and not 0 <= uart_char_arg < argc:
+        raise ValueError(f"uart_char_arg must be in [0, {argc})")
 
     capture = args.get("capture")
     if capture is not None:
         if not isinstance(capture, dict) or set(capture) - {
             "address_arg",
+            "sp_offset",
             "length_arg",
             "length",
             "max_length",
+            "type",
         }:
             raise ValueError(
-                "'capture' must describe address_arg and length_arg or length"
+                "'capture' must describe address_arg/sp_offset and length_arg, length, or type='cstring'"
             )
-        address_arg = _to_int(capture.get("address_arg"))
+        cap_type = capture.get("type", "bytes")
+        if cap_type not in ("bytes", "cstring"):
+            raise ValueError("capture type must be 'bytes' or 'cstring'")
+        address_arg = (
+            _to_int(capture.get("address_arg")) if "address_arg" in capture else None
+        )
+        sp_offset = (
+            _to_int(capture.get("sp_offset")) if "sp_offset" in capture else None
+        )
+        if (address_arg is None) == (sp_offset is None):
+            raise ValueError("capture requires exactly one of address_arg or sp_offset")
+        if address_arg is not None and not 0 <= address_arg < argc:
+            raise ValueError(f"capture address_arg must be in [0, {argc})")
         length_arg = (
             _to_int(capture.get("length_arg")) if "length_arg" in capture else None
         )
         fixed_length = _to_int(capture.get("length")) if "length" in capture else None
         max_length = _to_int(capture.get("max_length", 256))
-        if address_arg is None or not 0 <= address_arg < argc:
-            raise ValueError(f"capture address_arg must be in [0, {argc})")
-        if (length_arg is None) == (fixed_length is None):
+        if cap_type == "bytes" and (length_arg is None) == (fixed_length is None):
             raise ValueError("capture requires exactly one of length_arg or length")
         if length_arg is not None and not 0 <= length_arg < argc:
             raise ValueError(f"capture length_arg must be in [0, {argc})")
@@ -764,9 +904,11 @@ def _handle_record_calls(ctx, args: dict):
             raise ValueError("capture max_length must be in [0, 0x10000]")
         capture = {
             "address_arg": address_arg,
+            "sp_offset": sp_offset,
             "length_arg": length_arg,
             "length": fixed_length,
             "max_length": max_length,
+            "type": cap_type,
         }
 
     name = args.get("name", f"call_{address:#x}")
@@ -779,39 +921,65 @@ def _handle_record_calls(ctx, args: dict):
         "dropped": 0,
         "events": [],
     }
+    if uart_char_arg is not None:
+        state["uart_text"] = ""
 
     def record_entry(engine, _emu_backend):
         state["calls"] += 1
+        call_args = [int(engine.reg_read(reg)) for reg in arg_registers[:argc]]
+        if uart_char_arg is not None:
+            ch = call_args[uart_char_arg] & 0xFF
+            if ch:
+                state["uart_text"] += chr(ch) if (32 <= ch < 127 or ch in (9, 10, 13)) else f"\\x{ch:02x}"
         if len(state["events"]) >= max_events:
             state["dropped"] += 1
-            return
-        event = {
-            "call": state["calls"],
-            "pc": int(engine.reg_read(backend.REG_PC)),
-            "sp": int(engine.reg_read(backend.REG_SP)),
-            "args": [int(engine.reg_read(reg)) for reg in arg_registers[:argc]],
-        }
-        if capture is not None:
-            captured_address = event["args"][capture["address_arg"]]
-            requested_length = (
-                event["args"][capture["length_arg"]]
-                if capture["length_arg"] is not None
-                else capture["length"]
-            )
-            capture_length = min(requested_length, capture["max_length"])
-            captured = {
-                "address": captured_address,
-                "requested_length": requested_length,
-                "data": "",
+        else:
+            sp_val = int(engine.reg_read(backend.REG_SP))
+            event = {
+                "call": state["calls"],
+                "pc": int(engine.reg_read(backend.REG_PC)),
+                "sp": sp_val,
+                "args": call_args,
             }
-            try:
-                captured["data"] = bytes(
-                    engine.mem_read(captured_address, capture_length)
-                ).hex()
-            except Exception as error:
-                captured["error"] = str(error)
-            event["capture"] = captured
-        state["events"].append(event)
+            if capture is not None:
+                captured_address = (
+                    call_args[capture["address_arg"]]
+                    if capture["address_arg"] is not None
+                    else sp_val + capture["sp_offset"]
+                )
+                if capture["type"] == "cstring":
+                    captured = {
+                        "address": captured_address,
+                        "type": "cstring",
+                        "text": "",
+                    }
+                    try:
+                        raw = bytes(engine.mem_read(captured_address, capture["max_length"]))
+                        captured["text"] = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
+                    except Exception as error:
+                        captured["error"] = str(error)
+                else:
+                    requested_length = (
+                        call_args[capture["length_arg"]]
+                        if capture["length_arg"] is not None
+                        else capture["length"]
+                    )
+                    capture_length = min(requested_length, capture["max_length"])
+                    captured = {
+                        "address": captured_address,
+                        "requested_length": requested_length,
+                        "data": "",
+                    }
+                    try:
+                        captured["data"] = bytes(
+                            engine.mem_read(captured_address, capture_length)
+                        ).hex()
+                    except Exception as error:
+                        captured["error"] = str(error)
+                event["capture"] = captured
+            state["events"].append(event)
+        if stop_on_hit:
+            ctx.emu.stop()
 
     if not backend.break_n_run_code(address, record_entry):
         raise ValueError(
@@ -824,7 +992,7 @@ def _handle_record_calls(ctx, args: dict):
 
 
 def _handle_record_calls_status(ctx, args: dict):
-    address = _to_int(args.get("address"))
+    address = _resolve_addr(ctx, args.get("address"))
     if address is None:
         raise ValueError("'address' is required")
     state = getattr(ctx, "_rpc_call_recorders", {}).get(address)
@@ -834,22 +1002,150 @@ def _handle_record_calls_status(ctx, args: dict):
 
 
 def _handle_skip_func(ctx, args: dict):
-    address = _to_int(args.get("address"))
+    address = _resolve_addr(ctx, args.get("address"))
     name = args.get("name", "")
     retval = _to_int(args.get("retval", 0))
     ctx.emu.skip_func(address=address, name=name, retval=retval)
     return {"address": address, "retval": retval}
 
 
+def _handle_skip_funcs(ctx, args: dict):
+    targets = args.get("targets")
+    if targets is None:
+        raise ValueError("'targets' list or dict is required")
+    retval = _to_int(args.get("retval", 0))
+    count = ctx.emu.skip_funcs(targets, retval=retval)
+    return {"count": count, "retval": retval}
+
+
+def _handle_create_vtable(ctx, args: dict):
+    table_addr = _resolve_addr(ctx, args.get("table_addr"))
+    sentinel_base = _resolve_addr(ctx, args.get("sentinel_base"))
+    ptr_cell = _resolve_addr(ctx, args.get("ptr_cell")) if args.get("ptr_cell") is not None else None
+    slots = _to_int(args.get("slots")) if args.get("slots") is not None else None
+    argc = _to_int(args.get("argc", 5)) or 5
+    entries = args.get("entries", {})
+    handlers = {}
+    traps = {}
+    for off_key, spec in entries.items():
+        off = int(off_key, 0) if isinstance(off_key, str) else int(off_key)
+        if isinstance(spec, dict) and spec.get("trap"):
+            handlers[off] = 0
+            traps[off] = spec
+        elif isinstance(spec, dict) and "retval" in spec:
+            handlers[off] = _to_int(spec["retval"])
+        else:
+            handlers[off] = _to_int(spec)
+    info = ctx.emu.create_vtable(
+        table_addr,
+        sentinel_base,
+        handlers,
+        ptr_cell=ptr_cell,
+        slots=slots,
+        argc=argc,
+    )
+    for off, spec in traps.items():
+        target = sentinel_base + off
+        ctx.emu.emu.altFunc.pop(target, None)
+        ctx.emu.trap_func(
+            target,
+            name=spec.get("name", f"vtable+{off}"),
+            argc=_to_int(spec.get("argc", argc)) or argc,
+            capture=spec.get("capture"),
+        )
+    return info
+
+
+def _handle_trap_func(ctx, args: dict):
+    address = _resolve_addr(ctx, args.get("address"))
+    name = args.get("name", "")
+    argc = _to_int(args.get("argc", 4)) or 4
+    capture = args.get("capture")
+    ctx.emu.trap_func(address=address, name=name, argc=argc, capture=capture)
+    return {"address": address, "name": name or f"trap_{address:#x}", "argc": argc}
+
+
+def _handle_hooks_summary(ctx, args: dict):
+    return {
+        "hook_counts": dict(ctx.emu.emu.hook_counts),
+        "hook_sequences": {
+            f"{addr:#x}": {
+                "calls": st["calls"],
+                "actions_applied": st["actions_applied"],
+                "errors": len(st["errors"]),
+            }
+            for addr, st in getattr(ctx, "_rpc_hook_sequences", {}).items()
+        },
+        "call_recorders": {
+            f"{addr:#x}": {
+                "name": st["name"],
+                "calls": st["calls"],
+                "events": len(st["events"]),
+                "dropped": st["dropped"],
+            }
+            for addr, st in getattr(ctx, "_rpc_call_recorders", {}).items()
+        },
+        "traps": {
+            f"{addr:#x}": cfg["name"]
+            for addr, cfg in ctx.emu.emu.trap_funcs.items()
+        },
+    }
+
+
+def _handle_channel_push(ctx, args: dict):
+    name = args.get("name")
+    if not name:
+        raise ValueError("'name' is required")
+    data = _to_bytes(args.get("data", ""))
+    if not isinstance(data, bytes):
+        raise ValueError("'data' must be hex bytes or byte list")
+    queued = ctx.emu.channel_push(name, data)
+    return {"name": name, "pushed": len(data), "total_bytes": queued}
+
+
+def _handle_channel_pop(ctx, args: dict):
+    name = args.get("name")
+    if not name:
+        raise ValueError("'name' is required")
+    max_len = _to_int(args.get("max_len")) if args.get("max_len") is not None else None
+    blob = ctx.emu.channel_pop(name, max_len=max_len)
+    return {"name": name, "length": len(blob), "data": _from_bytes(blob)}
+
+
+def _handle_channel_status(ctx, args: dict):
+    name = args.get("name")
+    if name:
+        return ctx.emu.channel_peek(name)
+    return {
+        "channels": {
+            ch: ctx.emu.channel_peek(ch) for ch in sorted(ctx.emu._channels.keys())
+        }
+    }
+
+
+def _handle_blob_load(ctx, args: dict):
+    name = args.get("name")
+    if not name:
+        raise ValueError("'name' is required")
+    if "path" in args and args["path"]:
+        return ctx.emu.blob_load(name, args["path"])
+    if "data" in args:
+        data = _to_bytes(args["data"])
+        if not isinstance(data, bytes):
+            raise ValueError("'data' must be hex bytes or byte list")
+        return ctx.emu.blob_load(name, data)
+    raise ValueError("Provide either 'path' or 'data'")
+
+
 def _handle_break_n_jump(ctx, args: dict):
-    from_address = _to_int(args.get("from_address"))
-    to_address = _to_int(args.get("to_address"))
+    from_address = _resolve_addr(ctx, args.get("from_address"))
+    to_address = _resolve_addr(ctx, args.get("to_address"))
     ctx.emu.break_n_jump(from_address=from_address, to_address=to_address)
     return {"from": from_address, "to": to_address}
 
 
 def _handle_break_n_read(ctx, args: dict):
-    address = _to_int(args.get("address"))
+    address = _resolve_addr(ctx, args.get("address"))
     register = ctx.resolve_reg(args.get("register"))
     length = _to_int(args.get("length")) if "length" in args else None
     register_length = (
@@ -867,9 +1163,9 @@ def _handle_break_n_read(ctx, args: dict):
 
 
 def _handle_break_n_write(ctx, args: dict):
-    address = _to_int(args.get("address"))
+    address = _resolve_addr(ctx, args.get("address"))
     register = ctx.resolve_reg(args.get("register")) if "register" in args else None
-    offset = _to_int(args.get("offset")) if "offset" in args else None
+    offset = _resolve_addr(ctx, args.get("offset")) if "offset" in args else None
     data = _to_bytes(args.get("data")) if "data" in args else None
     name = args.get("name", "")
     ctx.emu.break_n_write(
@@ -883,22 +1179,31 @@ def _handle_break_n_write(ctx, args: dict):
 
 
 def _handle_skip(ctx, args: dict):
-    address = _to_int(args.get("address"))
+    address = _resolve_addr(ctx, args.get("address"))
     ctx.emu.skip(address=address)
     return {"address": address}
 
 
 def _handle_set_mem_hook(ctx, args: dict):
-    start = _to_int(args.get("start"))
-    end = _to_int(args.get("end")) if "end" in args else None
+    start = _resolve_addr(ctx, args.get("start"))
+    end = _resolve_addr(ctx, args.get("end")) if "end" in args else None
     access = args.get("access")
     value = _to_int(args.get("value")) if "value" in args else None
-    mr = memrange(start=start, end=end, access=access, value=value)
+    width = _to_int(args.get("width")) if "width" in args else None
+    mr = memrange(start=start, end=end, access=access, value=value, width=width)
     ctx.emu.set_mem_hook(mr)
     return {"start": start, "end": end}
 
 
 register_handler("skip_func", _handle_skip_func)
+register_handler("skip_funcs", _handle_skip_funcs)
+register_handler("create_vtable", _handle_create_vtable)
+register_handler("trap_func", _handle_trap_func)
+register_handler("hooks_summary", _handle_hooks_summary)
+register_handler("channel_push", _handle_channel_push)
+register_handler("channel_pop", _handle_channel_pop)
+register_handler("channel_status", _handle_channel_status)
+register_handler("blob_load", _handle_blob_load)
 register_handler("hook_sequence", _handle_hook_sequence)
 register_handler("hook_sequence_status", _handle_hook_sequence_status)
 register_handler("record_calls", _handle_record_calls)

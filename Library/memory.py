@@ -19,20 +19,28 @@ class memrange:
     access = None
     value = None
     func = None
+    width = None
 
     def __init__(
-        self, start, end: int = None, access: str = None, value: int = None, func=None
+        self,
+        start,
+        end: int = None,
+        access: str = None,
+        value: int = None,
+        func=None,
+        width: int = None,
     ) -> None:
         """Create one memory range descriptor.
 
         Usage:
-            memrange(start, end=None, access=None, value=None, func=None)
+            memrange(start, end=None, access=None, value=None, func=None, width=None)
         """
         self.start = start
         self.end = end
         self.access = access
         self.value = value
         self.func = func
+        self.width = width
 
 
 def alignAddr(addr):
@@ -42,6 +50,38 @@ def alignAddr(addr):
         alignAddr(addr)
     """
     return addr // PAGE_ALIGN * PAGE_ALIGN
+
+
+def map_missing_pages(engine, address: int, length: int, perms: int = UC_PROT_ALL):
+    """Map only the unmapped 4 KiB page gaps covering [address, address + length).
+
+    Usage:
+        map_missing_pages(engine, address, length, perms=UC_PROT_ALL)
+    """
+    if length <= 0 or engine is None:
+        return []
+    start = address & ~(PAGE_ALIGN - 1)
+    end = (address + length + PAGE_ALIGN - 1) & ~(PAGE_ALIGN - 1)
+    cursor = start
+    newly_mapped = []
+    for region_start, region_end, _permissions in sorted(engine.mem_regions()):
+        region_end += 1  # Unicorn reports inclusive end addresses.
+        if region_end <= cursor:
+            continue
+        if region_start >= end:
+            break
+        if region_start > cursor:
+            size = region_start - cursor
+            engine.mem_map(cursor, size, perms)
+            newly_mapped.append((cursor, size))
+        cursor = max(cursor, min(end, region_end))
+        if cursor >= end:
+            return newly_mapped
+    if cursor < end:
+        size = end - cursor
+        engine.mem_map(cursor, size, perms)
+        newly_mapped.append((cursor, size))
+    return newly_mapped
 
 
 class Memory(Logger):
@@ -74,6 +114,108 @@ class Memory(Logger):
         self.lock_detected_address = None
         self.lock_detected_pc = None
         self.mapped = {}
+        self.on_unmapped = "auto_map"
+        self.unmapped_events = []
+        self.max_unmapped_events = 256
+        self.mem_events = []
+        self.max_mem_events = 256
+
+    def reset_unmapped_events(self):
+        """Clear recorded unmapped memory access events.
+
+        Usage:
+            reset_unmapped_events()
+        """
+        self.unmapped_events = []
+
+    def set_unmapped_policy(self, policy: str):
+        """Configure how invalid memory accesses are handled.
+
+        Supported policies: 'auto_map' (default), 'fault', 'log_and_map'.
+
+        Usage:
+            set_unmapped_policy(policy)
+        """
+        if policy not in ("auto_map", "fault", "log_and_map"):
+            raise ValueError(
+                f"Unsupported on_unmapped policy: {policy!r}. "
+                "Use 'auto_map', 'fault', or 'log_and_map'."
+            )
+        self.on_unmapped = policy
+
+    def _inject_value(self, uc, address: int, value: int, size: int, width: int = None):
+        """Write an integer value with width matching the access or explicit width.
+
+        Usage:
+            _inject_value(uc, address, value, size, width=None)
+        """
+        write_width = width if width is not None else (size if size in (1, 2, 4, 8) else 4)
+        uc.mem_write(address, int(value).to_bytes(write_width, "little", signed=False))
+
+    def _dispatch_memrange(self, uc, access, address, size, value, memoryrange):
+        """Evaluate one memrange rule against a memory access event.
+
+        Usage:
+            _dispatch_memrange(uc, access, address, size, value, memoryrange)
+        """
+        flag = "W" if access == UC_MEM_WRITE else "R"
+        if memoryrange.end is None:
+            if address != memoryrange.start:
+                return
+            if memoryrange.access is not None:
+                if flag == memoryrange.access:
+                    if memoryrange.func is not None:
+                        pc = self.emu.reg_read(self.emu.REG_PC)
+                        memoryrange.func(uc, access, address, size, value, pc)
+                    elif memoryrange.value is not None:
+                        self._inject_value(
+                            uc,
+                            memoryrange.start,
+                            memoryrange.value,
+                            size,
+                            memoryrange.width,
+                        )
+            else:
+                pc = self.emu.reg_read(self.emu.REG_PC)
+                lr = self.emu.reg_read(self.emu.REG_RA)
+                if len(self.mem_events) < self.max_mem_events:
+                    self.mem_events.append(
+                        {"address": address, "access": flag, "size": size, "value": value, "pc": pc, "lr": lr}
+                    )
+                self.print(
+                    f"{hex(address)}[{flag}] : {hex(value)}, PC: {hex(pc)}, LR: {hex(lr)}"
+                )
+            return
+
+        if memoryrange.start <= address <= memoryrange.end:
+            if memoryrange.access is not None and flag != memoryrange.access:
+                return
+            if memoryrange.func is not None:
+                pc = self.emu.reg_read(self.emu.REG_PC)
+                memoryrange.func(uc, access, address, size, value, pc)
+            elif memoryrange.value is not None:
+                self._inject_value(uc, address, memoryrange.value, size, memoryrange.width)
+            else:
+                pc = self.emu.reg_read(self.emu.REG_PC)
+                lr = self.emu.reg_read(self.emu.REG_RA)
+                if len(self.mem_events) < self.max_mem_events:
+                    self.mem_events.append(
+                        {"address": address, "access": flag, "size": size, "value": value, "pc": pc, "lr": lr}
+                    )
+                self.print(
+                    f"{hex(address)}[{flag}] : {hex(value)}, PC: {hex(pc)}, LR: {hex(lr)}"
+                )
+
+    def make_range_hook(self, memoryrange: memrange):
+        """Build a Unicorn callback scoped to a single memrange.
+
+        Usage:
+            make_range_hook(memoryrange)
+        """
+        def _range_cb(uc, access, address, size, value, _user_data):
+            self._dispatch_memrange(uc, access, address, size, value, memoryrange)
+
+        return _range_cb
 
     def reset_lock_detector(self):
         """Reset repeated-address tracking before a new emulation run.
@@ -128,31 +270,7 @@ class Memory(Logger):
             return
         if self.memaddr:
             for memoryrange in self.memaddr:
-                if memoryrange.end is None:
-                    if memoryrange.access is not None:
-                        if address == memoryrange.start:
-                            if flag == memoryrange.access:
-                                uc.mem_write(
-                                    memoryrange.start, pack("<I", memoryrange.value)
-                                )
-                    elif address == memoryrange.start:
-                        self.print(
-                            f"{hex(address)}[{flag}] : {hex(value)}, PC: {hex(self.emu.reg_read(self.emu.REG_PC))}, LR: {hex(self.emu.reg_read(self.emu.REG_RA))}"
-                        )
-                else:
-                    if memoryrange.start <= address <= memoryrange.end:
-                        if (
-                            memoryrange.access is not None
-                            and flag != memoryrange.access
-                        ):
-                            continue
-                        if memoryrange.func is not None:
-                            pc = self.emu.reg_read(self.emu.REG_PC)
-                            memoryrange.func(uc, access, address, size, value, pc)
-                        else:
-                            self.print(
-                                f"{hex(address)}[{flag}] : {hex(value)}, PC: {hex(self.emu.reg_read(self.emu.REG_PC))}, LR: {hex(self.emu.reg_read(self.emu.REG_RA))}"
-                            )
+                self._dispatch_memrange(uc, access, address, size, value, memoryrange)
 
     def set_mem_hook(self, memoryrange: memrange):
         """Register one memory watch range.
@@ -251,30 +369,18 @@ class Memory(Logger):
         Usage:
             initStackAndArgs(RA, args, DisablePatchRA)
         """
-        mapped = False
-        addr = alignAddr(self.stack)
         sz = (self.stacksize + 1) * PAGE_ALIGN
-        for x in self.mappedarea:
-            start = x[0]
-            max = x[0] + x[1]
-            if start <= addr <= max:
-                if addr + sz < max:
-                    mapped = True
-                    break
-        if not mapped:
-            try:
-                if self.arch == "aarch64":
-                    self.mem_map(
-                        alignAddr(self.stack - (self.stacksize + 1) * PAGE_ALIGN),
-                        (self.stacksize + 1) * PAGE_ALIGN,
-                    )
-                else:
-                    self.mem_map(
-                        alignAddr(self.stack), (self.stacksize + 1) * PAGE_ALIGN
-                    )
-            except Exception as err:
-                self.print("initStackAndArgs MemMap: " + str(err))
-                pass
+        if self.arch == "aarch64":
+            stack_start = alignAddr(self.stack - sz)
+        else:
+            stack_start = alignAddr(self.stack)
+        try:
+            newly_mapped = map_missing_pages(self.emu.engine, stack_start, sz)
+            for mstart, msize in newly_mapped:
+                self.mapped[mstart] = msize
+        except Exception as err:
+            self.print("initStackAndArgs MemMap: " + str(err))
+            pass
         # sp = self.stack + self.ssize * PAGE_ALIGN
         sp = self.stack
         self.emu.reg_write(self.emu.REG_SP, sp)
@@ -301,19 +407,37 @@ class Memory(Logger):
             i += 1
 
     def hook_mem_invalid(self, uc, access, address, size, value, user_data):
-        """Auto-map missing pages and optionally fill them with original bytes.
+        """Handle invalid memory accesses according to the configured policy.
 
         Usage:
             hook_mem_invalid(uc, access, address, size, value, user_data)
         """
-        # breakpoint()
         addr = alignAddr(address)
         pc = self.emu.getReg(self.emu.REG_PC)
+        access_map = {
+            UC_MEM_READ_UNMAPPED: "R",
+            UC_MEM_WRITE_UNMAPPED: "W",
+            UC_MEM_FETCH_UNMAPPED: "X",
+        }
+        access_name = access_map.get(access, str(access))
+        if len(self.unmapped_events) < self.max_unmapped_events:
+            self.unmapped_events.append(
+                {
+                    "access": access_name,
+                    "address": address,
+                    "size": size,
+                    "pc": pc,
+                }
+            )
+        if self.on_unmapped == "fault":
+            self.print(
+                f"Unmapped memory {access_name} fault at {hex(address)} "
+                f"(size {hex(size)}) at PC {hex(pc)}"
+            )
+            return False
         self.print(
             f"Invalid mem read found at {hex(address)} with size {hex(size)} at PC {hex(pc)}"
         )
-        # if addr >= 0x200000:
-        #    uc.Stop()
         try:
             uc.mem_map(addr, PAGE_ALIGN)
         except Exception as err:

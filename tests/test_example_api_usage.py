@@ -27,6 +27,33 @@ class TestExampleApiUsage(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIn("emulation completed successfully", result.stdout)
 
+    def test_ai_rpc_workflow_example_runs_cleanly(self):
+        script = ROOT / "examples" / "ai_rpc_workflow.py"
+        with TemporaryDirectory() as workdir:
+            result = subprocess.run(
+                [sys.executable, str(script)],
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("Python demo OK", result.stdout)
+        self.assertIn("RPC multi-context demo OK", result.stdout)
+
+    def test_all_examples_parse_without_syntax_errors_or_wildcard_emulator_imports(self):
+        violations = []
+        for path in EXAMPLES:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.ImportFrom)
+                    and node.module == "emulator"
+                    and any(alias.name == "*" for alias in node.names)
+                ):
+                    violations.append(f"{path.relative_to(ROOT)}:{node.lineno}")
+        self.assertEqual([], violations)
+
     def test_examples_do_not_hardcode_repo_bootstrap_paths(self):
         violations = []
         for path in EXAMPLES:
@@ -39,7 +66,11 @@ class TestExampleApiUsage(unittest.TestCase):
         violations = []
         for path in EXAMPLES:
             text = path.read_text()
-            if "from emulator import" in text or "from Library" in text:
+            if (
+                "from emulator import" in text
+                or "from Library" in text
+                or "from emu_rpc import" in text
+            ):
                 if (
                     "Path(__file__).resolve()" not in text
                     and "IDA_EMU_PATH" not in text

@@ -8,6 +8,10 @@ from typing import Any, Dict, Iterable
 
 from mcp.server.mcpserver import MCPServer
 
+from emu_rpc.server.context import EmuContext
+from emu_rpc.server.main import _HANDLERS, dispatch_command
+from emu_rpc.server.tools import register_all_tools
+
 
 def _load_emulator_module():
     import emulator
@@ -65,20 +69,28 @@ def _get_public_methods(obj: Any) -> list[str]:
 
 
 def build_server() -> MCPServer[None]:
+    register_all_tools()
     server = MCPServer(
         name="emu_mcp",
         instructions=(
-            "MCP server for emu_rpc. Use emu_create to start a session, then call "
-            "methods documented in doc/api.md via emu_call."
+            "MCP server for emu_rpc. Create a session with emu_create or "
+            "emu_load_profile, then use emu_rpc_call / emu_rpc_batch / emu_inspect "
+            "(backed by the full emu_rpc command suite) or emu_call for raw methods."
         ),
     )
 
-    sessions: Dict[str, Any] = {}
+    sessions: Dict[str, EmuContext] = {}
 
-    def _get_session(session_id: str) -> Any:
+    def _get_context(session_id: str) -> EmuContext:
         if session_id not in sessions:
             raise ValueError(f"Unknown session_id: {session_id}")
         return sessions[session_id]
+
+    def _get_session(session_id: str) -> Any:
+        ctx = _get_context(session_id)
+        if ctx.emu is None:
+            raise ValueError(f"Session {session_id} has no active emulator")
+        return ctx.emu
 
     @server.tool(
         name="emu_create",
@@ -110,8 +122,33 @@ def build_server() -> MCPServer[None]:
             coloring=coloring,
         )
         session_id = uuid.uuid4().hex
-        sessions[session_id] = emu
+        ctx = EmuContext(session=None)
+        ctx.emu = emu
+        sessions[session_id] = ctx
         return {"session_id": session_id, "impl": impl, "arch": arch, "mode": mode}
+
+    @server.tool(
+        name="emu_load_profile",
+        description=(
+            "Create an emulator session directly from a declarative JSON board/target "
+            "profile (file path or inline dict)."
+        ),
+        structured_output=True,
+    )
+    def emu_load_profile(
+        profile: Dict[str, Any] | None = None,
+        path: str | None = None,
+        auto_setup: bool = False,
+    ) -> Dict[str, Any]:
+        ctx = EmuContext(session=None)
+        result = dispatch_command(
+            ctx,
+            "load_profile",
+            {"profile": profile, "path": path, "auto_setup": auto_setup},
+        )
+        session_id = uuid.uuid4().hex
+        sessions[session_id] = ctx
+        return {"session_id": session_id, **result}
 
     @server.tool(
         name="emu_close",
@@ -119,7 +156,7 @@ def build_server() -> MCPServer[None]:
         structured_output=True,
     )
     def emu_close(session_id: str) -> Dict[str, Any]:
-        _get_session(session_id)
+        _get_context(session_id)
         sessions.pop(session_id, None)
         return {"session_id": session_id, "closed": True}
 
@@ -139,6 +176,79 @@ def build_server() -> MCPServer[None]:
     def emu_list_methods(session_id: str) -> Dict[str, Any]:
         emu = _get_session(session_id)
         return {"methods": _get_public_methods(emu)}
+
+    @server.tool(
+        name="emu_rpc_commands",
+        description="List all high-level emu_rpc commands supported by emu_rpc_call.",
+        structured_output=True,
+    )
+    def emu_rpc_commands() -> Dict[str, Any]:
+        return {"commands": sorted(list(_HANDLERS.keys()) + ["batch"])}
+
+    @server.tool(
+        name="emu_rpc_call",
+        description=(
+            "Invoke any emu_rpc tool command (e.g. emulate, inspect, hook_sequence, "
+            "record_calls, trap_func, resume_trap, snapshot_save, map_region, "
+            "create_vtable, mem_dump_file, skip_funcs) against a session."
+        ),
+        structured_output=True,
+    )
+    def emu_rpc_call(
+        session_id: str,
+        cmd: str,
+        args: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
+        ctx = _get_context(session_id)
+        if cmd != "batch" and cmd not in _HANDLERS:
+            raise ValueError(f"Unknown RPC command: {cmd}")
+        result = dispatch_command(ctx, cmd, args or {})
+        return {"result": _serialize_output(result)}
+
+    @server.tool(
+        name="emu_rpc_batch",
+        description="Execute multiple emu_rpc commands atomically in one MCP tool call.",
+        structured_output=True,
+    )
+    def emu_rpc_batch(
+        session_id: str,
+        commands: Iterable[Dict[str, Any]],
+        stop_on_error: bool = True,
+    ) -> Dict[str, Any]:
+        ctx = _get_context(session_id)
+        result = dispatch_command(
+            ctx,
+            "batch",
+            {"commands": list(commands), "stop_on_error": stop_on_error},
+        )
+        return {"result": _serialize_output(result)}
+
+    @server.tool(
+        name="emu_inspect",
+        description=(
+            "Return a structured post-mortem snapshot of the session: PC/LR symbols, "
+            "registers, stack, disassembly around PC, traps, sysregs, unmapped events, "
+            "hook counts, and recent logs."
+        ),
+        structured_output=True,
+    )
+    def emu_inspect(
+        session_id: str,
+        disasm_count: int = 6,
+        stack_bytes: int = 64,
+        log_tail: int = 20,
+    ) -> Dict[str, Any]:
+        ctx = _get_context(session_id)
+        result = dispatch_command(
+            ctx,
+            "inspect",
+            {
+                "disasm_count": disasm_count,
+                "stack_bytes": stack_bytes,
+                "log_tail": log_tail,
+            },
+        )
+        return {"result": _serialize_output(result)}
 
     @server.tool(
         name="emu_call",

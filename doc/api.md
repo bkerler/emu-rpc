@@ -14,9 +14,9 @@ Scope notes:
 
 ### `Emu`
 
-`__init__(arch: str, mode: str = "", options=None, stack=0xF000000, stacklen: int = 0x10000, coloring=False, logger=None)`
+`__init__(arch: str, mode: str = "", options=None, stack=0xF000000, stacklen: int = 0x10000, coloring=False, logger=None, on_unmapped: str = None, quiet: bool = None)`
 
-Creates a top-level emulator wrapper, selects the backend, and wires memory management and tracing together.
+Creates a top-level emulator wrapper, selects the backend, and wires memory management, system-register shadowing, and tracing together. Also re-exported directly from `emu_rpc` (`from emu_rpc import Emu, MmioBank, TraceOptions, memrange`). Pass `quiet=True` (or set `EMU_RPC_QUIET=1`) to suppress stdout while still capturing messages in `emu.get_logs()`.
 
 Accepted values:
 
@@ -24,9 +24,10 @@ Accepted values:
 - `mode` for `"x86"`: `"16"`, `"32"`, `"64"`
 - `mode` for `"arm"`: `"arm"`, `"thumb"`
 - `mode` for `"mips"`: `"32be"`, `"32le"`, `"64be"`, `"64le"`, `"micro"`, `"3"`, `"32R6"`
-- `options` for ARM: `{"vfp": bool}`
-- `options` for AArch64: `{"fp_simd": bool, "pointer_auth": bool, "cpu": ...}`
+- `options` for ARM: `{"vfp": bool, "sysreg_mode": "off"|"skip"|"shadow", "sysregs": {...}, "on_unmapped": ...}` (aliases `cp15`, `cp15_regs` accepted)
+- `options` for AArch64: `{"fp_simd": bool, "pointer_auth": bool, "cpu": ..., "sysreg_mode": "off"|"skip"|"shadow", "sysregs": {...}, "on_unmapped": ...}`
 - `options` for x86-64: `{"compiler": "gcc" | "msvc"}`
+- `on_unmapped`: `"auto_map"` (default), `"fault"`, or `"log_and_map"`
 - Legacy Unicorn-style `(arch, mode)` constructor pairs are also accepted for x86, ARM, AArch64, and the documented MIPS modes.
 
 Example adapted from `examples/5g_da2.py`:
@@ -49,12 +50,21 @@ a = Emu(
 - `set_base(baseaddr)`: stores a base address used by file-backed loading helpers.
 - `set_filename(filename, base, offset, length=None)`: opens a file, loads its bytes into `self.rf`, and, when the file is ELF, maps its loadable segments and exports ELF symbols into `self.symbols`.
 - `get_bytes(address, length)`: reads raw bytes from the backing file buffer created by `set_filename()` or `setMemoryFileData()`.
-- `silentStart()`: creates the Unicorn engine immediately without starting emulation, which is useful when you want memory access before calling `eFunc()` or `emulate()`.
+- `silentStart()` / `ensure_started()` / `engine`: creates the Unicorn engine immediately without starting emulation; `ensure_started()` initializes lazily if needed and returns `emu.engine`.
 - `reset()`: drops the backend engine so the next execution starts from a fresh Unicorn instance.
-- `setData(address, data, init: bool = False)`: queues initial memory contents. `data` can be `bytes` or an `int`; integers are converted to little-endian words that match the backend width rules in `Emu.setData()`.
-- `set_mem_hook(memrange)`: installs a `Library.memory.memrange` object so reads and writes in a region can be logged, patched, or handled by Python code.
+- `setData(address, data, init: bool = False)`: queues initial memory contents, and if the engine is already started also maps missing pages and writes immediately to live memory. `data` can be `bytes` or an `int`.
+- `set_mem_hook(memrange)` / `attach_mmio(bank)`: installs a `Library.memory.memrange` watch or attaches a reusable `MmioBank` (`Library.mmio.MmioBank`) with named MMIO windows, monotonic timers, custom read/write handlers, and PC-tagged `report()` telemetry.
+- `get_regs(names)` / `set_regs(mapping)` / `add_code_hook(callback, begin=1, end=0)` / `remove_hook(handle)`: batch named-register helpers and single-address or global `UC_HOOK_CODE` lifecycle helpers.
 - `setMemoryFileData(filename, base, offset=0, size: int = None)`: queues raw file data for mapping into memory during initialization. Large inputs are split into 1 MiB chunks. Returns the loaded size.
-- `emu_setup(stopAddr, args=None, DisablePatchRA=False)`: initializes the engine, stack, call arguments, invalid-memory hook, and tracing hooks, but does not start execution yet.
+- `emu_setup(stopAddr, args=None, DisablePatchRA=False)`: initializes the engine, stack, call arguments, invalid-memory hook, and targeted (or global when tracing) code/memory hooks.
+- `map_region(start: int, size: int, name: str = "", perms: int = UC_PROT_ALL)`: maps zero-initialized pages safely via Unicorn without allocating large zero byte buffers, without overwriting loaded ROM overlays, and without colliding with stack setup.
+- `mem_regions()`: returns currently mapped regions with `start`, `end`, `size`, `perms`, and `name`.
+- `set_unmapped_policy(policy: str)` / `unmapped_events`: configures `"auto_map"`, `"fault"`, or `"log_and_map"` and exposes recorded invalid accesses.
+- `sysreg_state()` / `sysreg_read(reg)` / `sysreg_write(reg, val)` / `install_sysreg_hooks(start, size)`: inspects and mutates ARM32 CP15/CP14 and AArch64 `MRS`/`MSR` shadow state, observer callbacks (`emu.sysregs.on_access`), and access history (`writes` and `trace`).
+- `apply_profile(profile)` / `Emu.from_profile(profile)`: configures an emulator declaratively from a JSON file or dict (`arch`, `mode`, `options`, `regions`, `files`, `symbols`, `stubs`, `mem_values`, `regs`, `sysregs`, `traps`).
+- `add_symbols(mapping)` / `load_symbols(path)` / `resolve_addr(expr)` / `symbolize(addr)`: manages symbols and resolves `"symbol"` or `"symbol+0x10"` expressions.
+- `snapshot_save(name)` / `snapshot_restore(name)` / `snapshot_list()` / `snapshot_delete(name)`: saves and restores full CPU context, mapped memory, and shadow system registers.
+- `channel_push(name, data)` / `channel_pop(name, max_len=None)` / `channel_peek(name)` / `blob_load(name, source)`: named host FIFO queues and file blobs usable from Python and declarative RPC hooks.
 
 Examples:
 
@@ -80,12 +90,14 @@ a.set_mem_hook(memrange(start=0x10000000, end=0x12000000, func=handle_regs))
 
 #### Execution
 
-- `eFunc(address=None, retAddr=None, args=None, force=False, DisablePatchRA=False)`: prepares the emulator with `emu_setup()`, runs from `address` until `retAddr`, and returns the backend result register (`R0`, `X0`, `EAX`, and so on). In base `Emu`, `force` is unused.
+- `eFunc(address=None, retAddr=None, args=None, force=False, DisablePatchRA=False, max_steps=None)`: prepares the emulator with `emu_setup()`, runs from `address` until `retAddr` (or `max_steps`), and returns the backend result register (`R0`, `X0`, `EAX`, and so on). Accepts symbol strings for `address` and `retAddr`.
 - `step(count=1, timeout=0, stopAddr=-1)`: executes one or more Unicorn steps from the current `self.pc`.
-- `emulate(startAddr, stopAddr, timeout=0, count=1)`: runs from `startAddr` until `stopAddr` or until `self.active` becomes `False`.
+- `emulate(startAddr, stopAddr, timeout=0, count=1, max_steps=None, exact_steps=None)`: runs from `startAddr` until `stopAddr`, trap, fault, or `max_steps`. Uses targeted hooks and native Unicorn chunked execution for large `max_steps` when tracing is off.
+- `resume_from_trap(retval=0, stopAddr=-1, timeout=0, count=1, max_steps=None)`: sets `REG_RES = retval`, restores SP/LR from the most recent `trap_func` pause, and resumes execution.
 - `eBlock(codeStart=None, codeEnd=None)`: emulates a code range and then prints registers. Thumb ranges are handled correctly when you pass the public Thumb-style odd start and stop addresses.
 - `eUntilAddress(startAddr, stopAddr, args=None, TimeOut=0, Count=0)`: emulates until `stopAddr`, then prints registers. Thumb stop addresses are normalized internally, so odd public addresses such as `0x1005` are accepted.
-- `stop()`: stops the currently running Unicorn engine through `emu_stop()`.
+- `stop()`: clears `self.active` and stops the currently running Unicorn engine through `emu_stop()`.
+- `disasm(address=None, count=8)` / `inspect(disasm_count=6, stack_bytes=0x40, log_tail=20)` / `get_logs(tail=200)`: disassembles around PC (via optional Capstone) and builds a structured post-mortem snapshot.
 
 Examples:
 
@@ -104,11 +116,14 @@ a.step(count=1)
 #### Hooks, skips, and trace control
 
 - `skip_func(address: int, name: str = "", retval: int = 0)`: replaces a call target with a Python stub that logs the skip and returns `retval`.
+- `skip_funcs(targets, retval: int = 0)`: bulk-registers fixed-return stubs for a list of addresses/symbols or a `{target: retval}` dict.
+- `create_vtable(table_addr, sentinel_base, handlers, ptr_cell=None, slots=None, argc=5)`: builds a synthetic pointer table of sentinel stubs and binds handlers or fixed return values by byte offset.
+- `trap_func(address, name="", argc=4, capture=None)`: installs a yielding trap hook that pauses emulation with `stop_reason="hook-trap"` and records args + optional memory/cstring capture until `resume_from_trap()` is called.
 - `break_n_jump(from_address: int, to_address: int)`: when execution reaches `from_address`, rewrites the PC to `to_address`.
-- `break_n_read(address: int, register: int, length: int = None, register_length: int = None, name: str = "")`: prints a register value or a pointed-to buffer when the PC reaches `address`.
-- `break_n_write(address: int, register: int = None, offset: int = None, data: (int, bytes) = None, name: str = "")`: installs a write-style breakpoint descriptor. In the current implementation, it only performs work when both `data` and `offset` are set; if `register` is also set, the value is written to that register instead of memory.
+- `break_n_read(address: int, register, length: int = None, register_length = None, name: str = "")`: prints a register value or a pointed-to buffer when the PC reaches `address`. Accepts register names or constants.
+- `break_n_write(address: int, register = None, offset: int = None, data: (int, bytes) = None, name: str = "")`: writes an integer/bytes to a register or memory offset when the PC reaches `address`.
 - `break_n_run_code(address: int, func)`: calls `func(uc, emu)` when the PC reaches `address`.
-- `hook(address, func, argc, balance: bool = False)`: intercepts a function call at `address` and runs `func(backend, log_buffer, args)` instead. The first argument is the active architecture backend object, so helpers like `backend.mem_read()`, `backend.mem_write()`, `backend.reg_read()`, and `backend.reg_write()` are available. `args.R0`, `args.r0`, `args.R1`, and similar attribute accessors expose arguments using the active calling convention, and `args[0]`, `args[1]`, and assignment such as `args[1] = value` are supported for backward compatibility. When `balance=True`, the stack pointer is adjusted as though the original function had consumed stack arguments.
+- `hook(address, func, argc, balance: bool = False, name: str = "")`: intercepts a function call at `address` (int or symbol) and runs `func(backend, log_buffer, args)` instead, tracking hit counts in `emu.hook_counts`.
 - `setTrace(opt: TraceOptions)`: enables one or more trace flags. `TRACE_OFF` clears tracing; other flags are ORed into the existing mask.
 - `setTraceFilename(filename: str)`: sets the path used by `TRACE_PC_TO_FILE` and removes any existing file at that path.
 - `showTrace()`: prints the accumulated trace buffer.
@@ -158,12 +173,16 @@ a.writeTrace("/tmp/trace.txt")
 - `dumpSP()`: prints a backend-specific stack dump.
 - `LR()`: returns the link register for the active backend.
 - `PC()`: returns the current program counter.
-- `setReg(reg, value)`: queues a register value or writes it to the backend after initialization.
-- `getReg(reg)`: reads a backend register.
+- `setReg(reg, value)`: queues or writes a register value; accepts string names (`"R0"`, `"X0"`, `"PC"`, `"LR"`, `"SP"`) or Unicorn constants.
+- `getReg(reg)`: reads a backend register; accepts string names or Unicorn constants.
 - `mem_map(address: int, size: int, perms: int = UC_PROT_ALL)`: maps memory in the Unicorn engine.
 - `mem_read(address: int, length: int)`: reads bytes from emulated memory.
 - `mem_hexdump(address: int, length: int)`: pretty-prints a memory region using `Library.utils.hexdump()`.
-- `mem_write(address: int, data: bytes)`: writes bytes to emulated memory.
+- `mem_write(address, data: bytes)`: writes bytes to emulated memory (accepts symbol addresses).
+- `read_int` / `write_int` / `read_u8` / `read_u16` / `read_u32` / `read_u64` / `write_u8` / `write_u16` / `write_u32` / `write_u64`: typed integer memory accessors.
+- `read_cstring(address, max_len=256)` / `write_cstring(address, text)`: NUL-terminated string helpers.
+- `mem_dump_file(address, length, path)` / `mem_load_file(address, path, offset=0, length=None)` / `mem_hash(address, length, algo="sha256")` / `mem_compare(address, path, offset=0, length=None)`: direct file I/O and cryptographic/byte verification.
+- `format_hexdump(address, length)` / `format_sp(length=0x50)`: structured text/word formatters for memory and stack.
 
 Examples:
 
@@ -493,9 +512,13 @@ The most useful current examples for the documented API are:
 - `examples/fdt1.py`: `IdaEmu`, `memrange`, `skip`, `skip_func`, `break_n_jump`, `setTrace`, `showData`
 - `examples/netgear_telnet760.py`: `BinjaEmu`
 
-## RPC Server (`emu_rpc`)
+## RPC Server (`emu_rpc`) & Unified MCP (`emu-mcp`)
 
-In addition to the Python API and MCP server, the framework includes a Unix-socket JSON-RPC server (`emu_rpc`) that exposes the entire emulation API for agent integration.
+In addition to the Python API, the framework includes a Unix/TCP JSON-RPC daemon (`emu-rpc`) and a unified MCP server (`emu-mcp`) that share the same `EmuContext` and command handlers:
+
+- **Daemon & CLI**: `emu-rpc start --project my_firmware --detach`, followed by `load-profile`, `batch`, `context-*`, `snapshot-*`, `trap-func`/`resume-trap`, `inspect`, `mem-dump-file`/`mem-hash`, etc. See `SKILL.md` for the full command reference.
+- **MCP (`mcp_server.py`)**: exposes `emu_load_profile`, `emu_rpc_call`, `emu_rpc_batch`, `emu_rpc_commands`, and `emu_inspect` alongside backward-compatible `emu_create`, `emu_call`, `emu_list_methods`, `emu_list_sessions`, and `emu_close`.
+- **Standalone example**: run `python3 examples/ai_rpc_workflow.py` to exercise profiles, CP15/AArch64 sysreg shadowing, vtables, trap-and-resume, snapshots, and multi-context RPC batching without external binaries.
 
 ### Starting the Server
 

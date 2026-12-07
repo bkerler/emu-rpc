@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from emulator import TraceOptions
+from emu_rpc.server.context import _to_int
 from emu_rpc.server.main import register_handler
 
 _TRACE_MAP = {
@@ -38,8 +39,17 @@ def _handle_setTraceFilename(ctx, args: dict):
 
 
 def _handle_showTrace(ctx, args: dict):
-    ctx.emu.showTrace()
-    return {"status": "ok"}
+    buf = list(ctx.emu.emu.logBuffer)
+    offset = _to_int(args.get("offset", 0)) or 0
+    limit = _to_int(args.get("limit"))
+    tail = _to_int(args.get("tail"))
+    if tail is not None and tail > 0:
+        lines = buf[-tail:]
+    elif limit is not None:
+        lines = buf[offset : offset + limit]
+    else:
+        lines = buf[offset:]
+    return {"status": "ok", "lines": lines, "count": len(lines), "total": len(buf)}
 
 
 def _handle_writeTrace(ctx, args: dict):
